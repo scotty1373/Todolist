@@ -19,18 +19,14 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
+from .daily_report import daily_report, duration_text
 from .desktop_activity import ActivityTimeline
+from .desktop_report import DailyReportDialog
 from .desktop_style import ACCENT, BORDER, MUTED, RESUME, SELECTION, configure_application
-from .models import ExecutionDayRecord, ExecutionEnd, ExecutionState, Task, TaskStatus
+from .models import ExecutionDayRecord, ExecutionEnd, ExecutionState, ResumeContext, Task, TaskStatus
 from .reminder import ReminderService
 from .storage import TaskStorage, TaskStorageError
 from .utils import format_time_window
-
-
-def duration_text(value: float) -> str:
-    hours, remainder = divmod(int(value), 3600)
-    minutes, seconds = divmod(remainder, 60)
-    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
 def local_timestamp(value: datetime) -> str:
@@ -140,12 +136,36 @@ class LocalTaskWeb:
             self.server = None
 
 
+class ResumeDetails(QWidget):
+    def __init__(self):
+        super().__init__()
+        content = layout(self, gap=2)
+        self.progress = ElidedLabel("muted")
+        self.timing = ElidedLabel("clockCaption")
+        content.addWidget(self.progress)
+        content.addWidget(self.timing)
+        self.hide()
+
+    def sync(self, context: ResumeContext | None) -> None:
+        self.setVisible(context is not None)
+        if context is None:
+            return
+        self.progress.set_value(f"上次进展 · {context.progress}" if context.progress else "")
+        self.progress.setVisible(bool(context.progress))
+        if context.interrupted_at:
+            stamp = context.interrupted_at.astimezone().strftime("%m-%d %H:%M")
+            self.timing.set_value(f"{stamp} 中断  ·  中断前累计 {duration_text(context.elapsed_seconds)}")
+        else:
+            self.timing.set_value("暂无历史计时记录")
+
+
 class ResumeCard(QFrame):
     def __init__(self, resume, *, show_order=None):
         super().__init__()
         self.setObjectName("resume")
-        content = layout(self, horizontal=True, gap=12)
+        content = layout(self, gap=4)
         content.setContentsMargins(17, 9, 14, 10)
+        row = layout(horizontal=True, gap=12)
         titles = layout(gap=2)
         heading = layout(horizontal=True)
         self.heading = label("下一项待恢复", "resumeCaption")
@@ -158,16 +178,66 @@ class ResumeCard(QFrame):
         titles.addLayout(heading)
         self.name = ElidedLabel("nextName")
         titles.addWidget(self.name)
-        content.addLayout(titles, 1)
+        row.addLayout(titles, 1)
         self.go = button("恢复任务", resume, "resume")
-        content.addWidget(self.go)
+        row.addWidget(self.go)
+        content.addLayout(row)
+        self.details = ResumeDetails()
+        content.addWidget(self.details)
+        self.chain = ElidedLabel("resumeCaption")
+        content.addWidget(self.chain)
         self.go.setEnabled(False)
 
-    def sync(self, next_task: Task | None, completed: bool) -> None:
+    def sync(self, queue: tuple[Task, ...], completed: bool, context: ResumeContext | None) -> None:
+        next_task = queue[0] if queue else None
         self.heading.setText("已完成 · 下一项待恢复" if completed else "下一项待恢复")
         name = next_task.name if next_task else "暂无待恢复任务"
         self.name.set_value(name)
         self.go.setEnabled(next_task is not None)
+        self.details.sync(context)
+        self.chain.setVisible(len(queue) > 1)
+        if len(queue) > 1:
+            self.chain.set_value(f"恢复顺序（{len(queue)}） · " + " → ".join(task.name for task in queue))
+
+
+class ResumePrompt(QDialog):
+    """Offer a single, non-blocking return to the interrupted task."""
+
+    def __init__(self, parent, completed: str, task: Task, context: ResumeContext | None):
+        super().__init__(parent, Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint)
+        self.task = task
+        self.setWindowTitle("继续之前的任务？")
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setFixedWidth(396)
+        content = layout(self, padding=18, gap=10)
+        finished = ElidedLabel("caption")
+        finished.set_value(f"已完成 · {completed}")
+        content.addWidget(finished)
+        name = ElidedLabel("compactName")
+        name.set_value(task.name)
+        content.addWidget(name)
+        details = ResumeDetails()
+        content.addWidget(details)
+        details.sync(context)
+        if context and context.progress:
+            details.progress.hide()
+            progress = label(f"上次进展 · {context.progress}", "muted")
+            progress.setWordWrap(True)
+            progress.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            scroll = QScrollArea()
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            scroll.setWidgetResizable(True)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            scroll.setWidget(progress)
+            scroll.setFixedHeight(min(progress.heightForWidth(340) + 4, progress.fontMetrics().lineSpacing() * 5))
+            content.addWidget(scroll)
+        actions = layout(horizontal=True)
+        actions.addStretch()
+        actions.addWidget(button("先不恢复", self.reject, "quiet"))
+        self.go = button("恢复任务", self.accept, "primary")
+        actions.addWidget(self.go)
+        content.addLayout(actions)
 
 
 class DragBar(QWidget):
@@ -323,8 +393,25 @@ class HistoryDaySwitch(QSlider):
         event.ignore()
 
 
+def interruption_field(dialog, content, current: Task, draft: str) -> QPlainTextEdit:
+    heading = ElidedLabel("caption")
+    heading.set_value(f"中断前记一笔（选填） · {current.name}")
+    content.addWidget(heading)
+    editor = QPlainTextEdit()
+    editor.setAccessibleName(f"中断进展 · {current.name}")
+    editor.setPlaceholderText("做到哪里了？接下来要做什么？")
+    editor.setToolTip("可留空，按 Ctrl+Enter 确认")
+    editor.setFixedHeight(max(68, editor.fontMetrics().lineSpacing() * 2 + 24))
+    editor.setPlainText(draft)
+    editor.setTabChangesFocus(True)
+    content.addWidget(editor)
+    submit = QShortcut(QKeySequence("Ctrl+Return"), dialog)
+    submit.activated.connect(dialog.save.click)
+    return editor
+
+
 class NewTaskDialog(QDialog):
-    def __init__(self, parent, current: Task | None):
+    def __init__(self, parent, current: Task | None, draft: str = ""):
         super().__init__(parent)
         self.setWindowTitle("新增任务")
         self.setMinimumWidth(392)
@@ -342,15 +429,16 @@ class NewTaskDialog(QDialog):
             shortcut.activated.connect(choice.click)
             choice.setToolTip(key)
             content.addWidget(choice)
+        self.save = button("保存任务", self.accept, "primary")
+        self.note = None
         if current:
-            hint = label("选择切换后，当前任务会进入待恢复。", "muted")
-            hint.setWordWrap(True)
-            content.addWidget(hint)
+            self.note = interruption_field(self, content, current, draft)
+            self.note.setEnabled(False)
+            self.activate.toggled.connect(self.note.setEnabled)
 
         actions = layout(horizontal=True)
         actions.addStretch()
         actions.addWidget(button("取消", self.reject, "quiet"))
-        self.save = button("保存任务", self.accept, "primary")
         self.save.setDefault(True)
         actions.addWidget(self.save)
         content.addLayout(actions)
@@ -363,6 +451,106 @@ class NewTaskDialog(QDialog):
 
     def update_save(self) -> None:
         self.save.setEnabled(bool(self.name.text().strip()) and (self.keep.isChecked() or self.activate.isChecked()))
+
+
+class SwitchDialog(QDialog):
+    def __init__(self, parent, current: Task | None, draft: str, *, target=None, choices=()):
+        super().__init__(parent)
+        self.setMinimumWidth(400)
+        content = layout(self, padding=20, gap=12)
+        self.picker = None
+        self.setWindowTitle("切换任务" if target or choices else "中断任务")
+        self.save = button("切换任务" if current else "开始执行", self.accept, "primary")
+        if choices:
+            content.addWidget(label("接下来想做哪项任务？", "caption"))
+            self.picker = ChoiceBox()
+            self.picker.setAccessibleName("选择要执行的任务")
+            self.picker.setPlaceholderText("选择一项未完成任务")
+            self.picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            self.picker.setMinimumContentsLength(22)
+            for task in choices:
+                self.picker.addItem(f"{task.name}  [{task.id}]", task.id)
+            self.picker.setCurrentIndex(-1)
+            content.addWidget(self.picker)
+            self.save.setEnabled(False)
+            self.picker.currentIndexChanged.connect(lambda index: self.save.setEnabled(index >= 0))
+        elif target:
+            title = ElidedLabel("section")
+            title.set_value(f"切换到 · {target.name}")
+            content.addWidget(title)
+        else:
+            self.save.setText("中断任务")
+        self.note = interruption_field(self, content, current, draft) if current else None
+        actions = layout(horizontal=True)
+        actions.addStretch()
+        actions.addWidget(button("取消", self.reject, "quiet"))
+        self.save.setDefault(True)
+        actions.addWidget(self.save)
+        content.addLayout(actions)
+
+
+class TaskInfoDialog(QDialog):
+    def __init__(self, overlay, state: ExecutionState, draft: str):
+        super().__init__(overlay, Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint)
+        self.state = state
+        self.storage = overlay.board.storage
+        task = state.current_task
+        self.setWindowTitle("补充任务信息")
+        self.setMinimumWidth(400)
+        content = layout(self, padding=18, gap=10)
+        title = ElidedLabel("section")
+        title.set_value(task.name)
+        content.addWidget(title)
+        latest = next((n for n in reversed(state.notes) if n.task_id == task.id), None)
+        if latest:
+            progress = ElidedLabel("muted")
+            progress.set_value(f"最近进展 · {latest.text}")
+            content.addWidget(progress)
+        content.addWidget(label("本次进展 · 追加到切换历史和日报", "caption"))
+        self.note = QPlainTextEdit(draft)
+        self.note.setAccessibleName("本次进展")
+        self.note.setPlaceholderText("记下已完成的工作、问题或下一步")
+        self.note.setFixedHeight(100)
+        self.note.setTabChangesFocus(True)
+        content.addWidget(self.note)
+        content.addWidget(label("任务说明 · 可修改", "caption"))
+        self.description = QPlainTextEdit(task.description or "")
+        self.original_description = self.description.toPlainText()
+        self.description.setAccessibleName("任务说明")
+        self.description.setPlaceholderText("任务背景、要求或参考链接")
+        self.description.setFixedHeight(78)
+        self.description.setTabChangesFocus(True)
+        content.addWidget(self.description)
+        actions = layout(horizontal=True)
+        actions.addWidget(label("Ctrl+Enter 保存", "muted"))
+        actions.addStretch()
+        actions.addWidget(button("取消", self.reject, "quiet"))
+        self.save = button("保存", self.accept, "primary")
+        actions.addWidget(self.save)
+        content.addLayout(actions)
+        shortcut = QShortcut(QKeySequence("Ctrl+Return"), self)
+        shortcut.activated.connect(self.save.click)
+        self.note.textChanged.connect(self.update_save)
+        self.description.textChanged.connect(self.update_save)
+        self.update_save()
+        self.note.setFocus()
+
+    def update_save(self):
+        self.save.setEnabled(bool(self.note.toPlainText().strip())
+                             or self.description.toPlainText() != self.original_description)
+
+    def accept(self):
+        task = self.state.current_task
+        description = self.description.toPlainText()
+        try:
+            self.storage.supplement_task(
+                task.id, self.note.toPlainText(), expected_execution=self.state,
+                description=description if description != self.original_description else None,
+            )
+        except (OSError, TaskStorageError, ValueError) as error:
+            QMessageBox.warning(self, "信息未保存", str(error))
+            return
+        super().accept()
 
 
 class FloatingFocus(QWidget):
@@ -385,6 +573,14 @@ class FloatingFocus(QWidget):
         caption.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         top.addWidget(caption)
         top.addStretch()
+        self.add_task = button("＋ 新增任务", board.create_task)
+        self.add_task.setToolTip("新增任务（Ctrl+N）")
+        top.addWidget(self.add_task)
+        new_task_shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.New), self)
+        new_task_shortcut.activated.connect(self.add_task.click)
+        self.report = button("日报", lambda: board.show_report(self), "quiet")
+        self.report.setToolTip("预览并导出今日日报")
+        top.addWidget(self.report)
         open_main = button("主窗口", board.reveal_current, "quiet")
         top.addWidget(open_main)
         dismiss = button("×", self.close, "quiet")
@@ -400,6 +596,8 @@ class FloatingFocus(QWidget):
         focus_row.addWidget(self.name, 1)
         focus_row.addWidget(self.clock)
         content.addLayout(focus_row)
+        self.context = ResumeDetails()
+        content.addWidget(self.context)
         self.resume = ResumeCard(board.resume_next)
         content.addWidget(self.resume)
 
@@ -416,18 +614,50 @@ class FloatingFocus(QWidget):
 
         actions = layout(horizontal=True)
         self.finish = button("完成当前", board.complete_current)
+        self.info = button("补充信息", self.supplement)
+        self.info.setToolTip("记录本次进展或修改任务说明")
         self.interrupt = button("中断", board.interrupt_current, "quiet")
-        self.web = button("在 Web 中查看", board.open_current_in_web, "quiet")
-        for action in (self.finish, self.interrupt, self.web):
+        self.web = button("查看 Web", board.open_current_in_web, "quiet")
+        self.task_actions = (self.finish, self.info, self.interrupt, self.web)
+        for action in self.task_actions:
             actions.addWidget(action)
         actions.addStretch()
         content.addLayout(actions)
+        self.feedback = QTimer(self)
+        self.feedback.setSingleShot(True)
+        self.feedback.timeout.connect(lambda: self.info.setText("补充信息"))
 
-    def sync(self, active, next_task, completed, alternatives) -> None:
+    def supplement(self):
+        state = self.board.execution
+        task = state.current_task
+        if not task:
+            return
+        dialog = TaskInfoDialog(self, state, self.board.note_drafts.get(task.id, ""))
+        result = dialog.exec()
+        dialog.deleteLater()
+        if result != QDialog.DialogCode.Accepted:
+            return
+        if dialog.note.toPlainText().strip():
+            self.board.note_drafts.pop(task.id, None)
+            if self.board.checkin_task_id == task.id:
+                self.board.note_input.clear()
+                self.board.progress_editor.hide()
+        self.board.poll()
+        self.board.show_notice(f"已保存任务信息 · {task.name}")
+        self.info.setText("已保存 ✓")
+        self.feedback.start(1800)
+
+    def sync(self, active, current_context, next_context, completed, alternatives) -> None:
         self.name.set_value(active.name if active else "暂无当前任务")
-        self.resume.sync(next_task, completed)
-        self.resume.setVisible(next_task is not None)
-        for control in (self.finish, self.interrupt, self.web):
+        self.context.sync(current_context)
+        self.resume.sync(self.board.resume_queue, completed, next_context)
+        self.resume.setVisible(bool(self.board.resume_queue))
+        if self.isVisible():
+            self.adjustSize()
+            screen = self.screen().availableGeometry()
+            if self.geometry().bottom() > screen.bottom():
+                self.move(self.x(), max(screen.top(), screen.bottom() + 1 - self.height()))
+        for control in self.task_actions:
             control.setEnabled(active is not None)
         previous = self.tasks.currentData()
         with QSignalBlocker(self.tasks):
@@ -445,7 +675,12 @@ class FloatingFocus(QWidget):
     def switch_task(self) -> None:
         task_id = self.tasks.currentData()
         if task_id:
-            self.board.start(task_id)
+            self.board.start(task_id, owner=self)
+
+    def hideEvent(self, event) -> None:
+        if self.board.resume_prompt and self.board.resume_prompt.parentWidget() is self:
+            self.board.resume_prompt.reject()
+        super().hideEvent(event)
 
 
 class TaskDesktop(QMainWindow):
@@ -455,6 +690,7 @@ class TaskDesktop(QMainWindow):
         self.web = LocalTaskWeb(storage)
         self.execution = ExecutionState((), (), None)
         self.resume_queue = ()
+        self.resume_prompt = None
         self.tasks_by_id = {}
         self.history_follows_today = True
         self.revision = None
@@ -504,10 +740,11 @@ class TaskDesktop(QMainWindow):
         more.setText("更多")
         more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         controls = QMenu(more)
+        controls.addAction("导出今日日报", lambda: self.show_report(self))
         controls.addAction("打开 Web 日程", lambda: self.open_in_web(None))
         controls.addAction("导入旧任务…", self.import_tasks)
         controls.addSeparator()
-        controls.addAction("退出", self.close)
+        controls.addAction("退出", self.quit_application)
         more.setMenu(controls)
         toolbar.addWidget(more)
         page.addWidget(self.toolbar)
@@ -585,6 +822,8 @@ class TaskDesktop(QMainWindow):
         timing.addWidget(self.elapsed)
         summary.addWidget(timer)
         content.addLayout(summary)
+        self.current_context = ResumeDetails()
+        content.addWidget(self.current_context)
 
         actions = layout(horizontal=True, gap=6)
         self.finish = button("已完成", self.complete_current)
@@ -711,7 +950,11 @@ class TaskDesktop(QMainWindow):
 
         self.history_summary = label(role="muted")
         self.history_summary.setWordWrap(True)
-        content.addWidget(self.history_summary)
+        summary = layout(horizontal=True)
+        summary.addWidget(self.history_summary, 1)
+        self.export_report = button("导出日报", self.export_history_day)
+        summary.addWidget(self.export_report)
+        content.addLayout(summary)
         self.history = table(("任务", "开始", "结束", "用时", "执行状态"), (76, 76, 104, 92))
         self.history.setAccessibleName("执行记录")
         self.history.setWordWrap(False)
@@ -724,6 +967,24 @@ class TaskDesktop(QMainWindow):
         content.addWidget(self.history)
         content.addWidget(self.history_total)
         return panel
+
+    def export_history_day(self):
+        day = None if self.history_all.isChecked() else self.history_date.date().toPython()
+        self.show_report(self, day)
+
+    def show_report(self, owner, day=None):
+        try:
+            state = self.storage.get_execution_state()
+        except (OSError, TaskStorageError) as error:
+            QMessageBox.warning(owner, "无法读取执行记录", str(error))
+            return
+        now = datetime.now(timezone.utc)
+        day = day or now.astimezone().date()
+        dialog = DailyReportDialog(owner, day, daily_report(state, day, now))
+        if owner is self.floating:
+            dialog.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
+        dialog.exec()
+        dialog.deleteLater()
 
     def set_history_day(self, days_ago: int) -> None:
         self.history_follows_today = days_ago == 0
@@ -763,10 +1024,41 @@ class TaskDesktop(QMainWindow):
             self.render_history()
             self.render_activity()
             latest = self.execution.periods[-1] if self.execution.periods else None
-            if (self.completion_prompt() and previous and previous != latest
-                    and self.minimized_to_tray and self.tray_available() and self.tray.supportsMessages()):
-                self.tray.showMessage("TodoList · 当前任务已完成", f"可以继续「{self.resume_queue[0].name[:100]}」")
+            if self.resume_prompt and (
+                latest != previous or not self.resume_queue or self.resume_queue[0] != self.resume_prompt.task
+            ):
+                self.resume_prompt.reject()
+            if previous and previous != latest and self.completion_prompt():
+                self.offer_resume()
         self.refresh_elapsed()
+
+    def offer_resume(self) -> None:
+        state = self.execution
+        task = self.resume_queue[0]
+        overlay = self.floating if self.floating and self.floating.isVisible() else None
+        if not overlay and (self.isMinimized() or not self.isVisible()):
+            if self.tray_available() and self.tray.supportsMessages():
+                self.tray.showMessage("TodoList · 当前任务已完成", f"可以继续「{task.name[:100]}」")
+            return
+        owner = overlay or self
+        dialog = ResumePrompt(owner, state.periods[-1].task_name, task, state.resume_context(task.id))
+        self.resume_prompt = dialog
+
+        def finished(result):
+            self.resume_prompt = None
+            if result == QDialog.DialogCode.Accepted:
+                self.change_execution(task.id, state)
+
+        dialog.finished.connect(finished)
+        dialog.adjustSize()
+        if overlay:
+            area = overlay.screen().availableGeometry().adjusted(8, 8, -8, -8)
+            y = overlay.geometry().bottom() + 8
+            if y + dialog.height() + 36 > area.bottom():
+                y = overlay.y() - dialog.height() - 44
+            x = min(overlay.x(), area.right() - dialog.width())
+            dialog.move(max(area.left(), x), max(area.top(), y))
+        dialog.show()
 
     def completion_prompt(self) -> bool:
         return bool(
@@ -791,10 +1083,12 @@ class TaskDesktop(QMainWindow):
         self.switch_other.setEnabled(bool(alternatives))
         self.switch_other.setVisible(bool(current or alternatives))
         remaining = len(self.resume_queue)
-        next_task = self.resume_queue[0] if remaining else None
+        current_context = self.execution.resume_context(current.id) if current else None
+        next_context = self.execution.resume_context(self.resume_queue[0].id) if remaining else None
+        self.current_context.sync(current_context)
         completed = self.completion_prompt()
-        self.resume_card.sync(next_task, completed)
-        self.resume_strip.setVisible(bool(next_task))
+        self.resume_card.sync(self.resume_queue, completed, next_context)
+        self.resume_strip.setVisible(bool(remaining))
         self.resume_list_button.setText(f"查看顺序（{remaining} 项）")
         self.resume_list_button.setVisible(remaining > 1)
 
@@ -808,7 +1102,7 @@ class TaskDesktop(QMainWindow):
             self.save_note.setEnabled(bool(self.note_input.toPlainText().strip()))
         self.update_checkin()
         if self.floating:
-            self.floating.sync(current, next_task, completed, alternatives)
+            self.floating.sync(current, current_context, next_context, completed, alternatives)
 
     def available_tasks(self) -> list[Task]:
         current = self.execution.current_task
@@ -954,6 +1248,7 @@ class TaskDesktop(QMainWindow):
         periods = self.execution.periods
         now = datetime.now(timezone.utc)
         day = None if self.history_all.isChecked() else self.history_date.date().toPython()
+        self.export_report.setText("导出日报" if day else "导出今日日报")
         offset = (QDate.currentDate().toPython() - day).days if day is not None else -1
         self.history_day_switch.select_day(offset if 0 <= offset < len(HistoryDaySwitch.dates) else None)
         for column in (1, 2):
@@ -980,12 +1275,7 @@ class TaskDesktop(QMainWindow):
                 self.history_task_totals[period.task_id] += elapsed if record.ended_at is not None else 0
                 if record.end_reason == ExecutionEnd.COMPLETED:
                     completed.add(period.task_id)
-                if record.end_reason:
-                    status = "已完成" if record.end_reason == ExecutionEnd.COMPLETED else record.end_reason.label
-                    if record.end_reason in (ExecutionEnd.SWITCHED, ExecutionEnd.INTERRUPTED):
-                        status = "已中断"
-                else:
-                    status = "进行中" if record.ended_at is None else "跨日继续"
+                status = record.status_label
                 start = local_timestamp(record.started_at)
                 end = local_timestamp(record.ended_at) if record.ended_at else None
                 end_display = end[visible_time] if end else "—"
@@ -1047,19 +1337,47 @@ class TaskDesktop(QMainWindow):
     def show_notice(self, message: str) -> None:
         self.notice.set_value(message)
 
-    def perform(self, callback) -> None:
+    def perform(self, callback) -> bool:
         try:
             self.show_notice(callback())
             self.refresh(force=True)
+            return True
         except (OSError, ValueError, TaskStorageError) as error:
             QMessageBox.warning(self if self.isVisible() else self.floating, "TodoList", str(error))
+            return False
 
-    def start(self, task_id: str) -> None:
+    def change_execution(self, task_id: str | None, state: ExecutionState, note: str = "") -> None:
         def begin():
-            task = self.storage.mark_doing(task_id, exact=True, allow_completed=False)
+            if task_id is None:
+                task = self.storage.interrupt_task(
+                    state.current_task.id, exact=True, interruption_note=note, expected_execution=state,
+                )
+                return f"已中断 · {task.name}"
+            task = self.storage.mark_doing(
+                task_id, exact=True, allow_completed=False, interruption_note=note, expected_execution=state,
+            )
             return f"正在执行 · {task.name}"
 
-        self.perform(begin)
+        self.perform_transition(begin, state, note)
+
+    def perform_transition(self, callback, state: ExecutionState, note: str) -> bool:
+        current = state.current_task
+        if current and note.strip():
+            self.note_drafts[current.id] = note
+
+        def save():
+            message = callback()
+            if current and note.strip():
+                self.note_drafts.pop(current.id, None)
+            return message
+
+        return self.perform(save)
+
+    def start(self, task_id: str, *, owner=None) -> None:
+        if self.execution.current_task:
+            self.switch_dialog(owner or self, target=self.tasks_by_id[task_id])
+        else:
+            self.change_execution(task_id, self.execution)
 
     def start_selected(self) -> None:
         task = self.selected_task()
@@ -1067,8 +1385,13 @@ class TaskDesktop(QMainWindow):
             self.start(task.id)
 
     def create_task(self) -> None:
-        dialog = NewTaskDialog(self, self.execution.current_task)
         anchor = self.sender()
+        owner = anchor.window() if isinstance(anchor, QPushButton) else self
+        state = self.execution
+        draft = self.note_drafts.get(state.current_task.id, "") if state.current_task else ""
+        dialog = NewTaskDialog(owner, state.current_task, draft)
+        if owner is self.floating:
+            dialog.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
         if isinstance(anchor, QPushButton):
             dialog.adjustSize()
             screen = anchor.screen().availableGeometry().adjusted(8, 8, -8, -8)
@@ -1079,44 +1402,45 @@ class TaskDesktop(QMainWindow):
             if y + dialog.height() + 32 > screen.bottom():
                 y = min(above.y() - dialog.height() - 38, screen.bottom() - dialog.height() - 32)
             dialog.move(max(x, screen.left()), max(y, screen.top()))
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+        result = dialog.exec()
+        dialog.deleteLater()
+        if result != QDialog.DialogCode.Accepted:
             return
         activate = dialog.activate.isChecked()
+        note = dialog.note.toPlainText() if activate and dialog.note else ""
+        task = Task(dialog.name.text().strip())
 
         def add():
-            task = self.storage.add_task(Task(dialog.name.text().strip()), activate=activate)
+            self.storage.add_task(task, activate=activate, interruption_note=note, expected_execution=state)
             return f"{'已开始执行' if activate else '已加入任务列表'} · {task.name}"
 
-        self.perform(add)
+        if self.perform_transition(add, state, note) and owner is self.floating and not activate:
+            owner.tasks.setCurrentIndex(owner.tasks.findData(task.id))
 
     def choose_task(self) -> None:
         alternatives = self.available_tasks()
-        if not alternatives:
+        if alternatives:
+            self.switch_dialog(self, choices=alternatives)
+
+    def switch_dialog(self, owner, *, target=None, choices=()) -> None:
+        state = self.execution
+        current = state.current_task
+        draft = self.note_drafts.get(current.id, "") if current else ""
+        dialog = SwitchDialog(owner, current, draft, target=target, choices=choices)
+        if owner is self.floating:
+            dialog.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
+        result = dialog.exec()
+        dialog.deleteLater()
+        if result != QDialog.DialogCode.Accepted:
             return
-        dialog = QDialog(self)
-        dialog.setWindowTitle("切换任务")
-        dialog.setMinimumWidth(400)
-        content = layout(dialog, padding=24, gap=12)
-        content.addWidget(label("接下来想做哪项任务？", "caption"))
-        picker = ChoiceBox()
-        picker.setAccessibleName("选择要执行的任务")
-        picker.setPlaceholderText("选择一项未完成任务")
-        picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        picker.setMinimumContentsLength(22)
-        for task in alternatives:
-            picker.addItem(f"{task.name}  [{task.id}]", task.id)
-        picker.setCurrentIndex(-1)
-        content.addWidget(picker)
-        actions = layout(horizontal=True)
-        actions.addStretch()
-        actions.addWidget(button("取消", dialog.reject, "quiet"))
-        switch = button("开始执行", dialog.accept, "primary")
-        switch.setEnabled(False)
-        picker.currentIndexChanged.connect(lambda index: switch.setEnabled(index >= 0))
-        actions.addWidget(switch)
-        content.addLayout(actions)
-        if dialog.exec() == QDialog.DialogCode.Accepted and picker.currentData():
-            self.start(picker.currentData())
+        if dialog.picker:
+            task_id = dialog.picker.currentData()
+            if not task_id:
+                return
+        else:
+            task_id = target.id if target else None
+        note = dialog.note.toPlainText() if dialog.note else ""
+        self.change_execution(task_id, state, note)
 
     def show_resume_order(self) -> None:
         self.tabs.setCurrentIndex(0)
@@ -1125,12 +1449,14 @@ class TaskDesktop(QMainWindow):
 
     def resume_next(self) -> None:
         if self.resume_queue:
-            self.start(self.resume_queue[0].id)
+            source = self.sender()
+            owner = source.window() if isinstance(source, QPushButton) else self
+            self.start(self.resume_queue[0].id, owner=owner)
 
     def interrupt_current(self) -> None:
-        task = self.execution.current_task
-        if task:
-            self.perform(lambda: f"已中断 · {self.storage.interrupt_task(task.id, exact=True).name}")
+        if self.execution.current_task:
+            source = self.sender()
+            self.switch_dialog(source.window() if isinstance(source, QPushButton) else self)
 
     def complete_selected(self) -> None:
         task = self.selected_task()
@@ -1227,7 +1553,7 @@ class TaskDesktop(QMainWindow):
         menu.setDefaultAction(restore)
         menu.addAction("打开悬浮窗", self.open_floating)
         menu.addSeparator()
-        menu.addAction("退出", self.close)
+        menu.addAction("退出", self.quit_application)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self.on_tray_activation)
         self.tray.messageClicked.connect(self.show_main_window)
@@ -1245,6 +1571,8 @@ class TaskDesktop(QMainWindow):
         super().changeEvent(event)
         if event.type() == QEvent.Type.WindowStateChange:
             if self.isMinimized():
+                if self.resume_prompt:
+                    self.resume_prompt.reject()
                 self.restore_maximized = bool(event.oldState() & Qt.WindowState.WindowMaximized)
                 QTimer.singleShot(0, self.show_floating_when_minimized)
             elif self.floating_for_minimize:
@@ -1292,12 +1620,30 @@ class TaskDesktop(QMainWindow):
             self.show_main_window()
 
     def closeEvent(self, event) -> None:
+        if QApplication.instance().isSavingSession():
+            super().closeEvent(event)
+            return
+        event.ignore()
+        if self.resume_prompt:
+            self.resume_prompt.reject()
+        if not self.tray_available():
+            self.showMinimized()
+            return
+        if not self.isMinimized():
+            self.restore_maximized = self.isMaximized()
+        self.minimized_to_tray = True
+        self.hide()
+        self.floating_for_minimize = False
+        if self.floating:
+            self.floating.hide()
+
+    def quit_application(self) -> None:
         self.poller.stop()
+        self.hide()
         self.tray.hide()
         if self.floating:
             self.floating.close()
         self.web.close()
-        super().closeEvent(event)
         QApplication.instance().quit()
 
 

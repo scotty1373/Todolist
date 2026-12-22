@@ -117,6 +117,66 @@ class ExecutionTests(unittest.TestCase):
         reopened.delete_task(self.a.id)
         self.assertEqual(reopened.get_execution_state().pending_resume, ())
 
+    def test_nested_interruptions_keep_progress_through_reopen_and_resume(self):
+        self.store.mark_doing(self.a.id)
+        self.store.add_progress(self.a.id, "first draft")
+        self.store.mark_doing(self.b.id, interruption_note="  check A  ")
+        c = self.store.add_task(Task("C"), activate=True, interruption_note="check B")
+        self.store.mark_done(c.id)
+        store = TaskStorage(self.path)
+        state = store.get_execution_state()
+        self.assertEqual([t.id for t in state.pending_resume], [self.b.id, self.a.id])
+        self.assertEqual(state.resume_context(self.b.id).progress, "check B")
+        self.assertEqual(state.resume_context(self.a.id).progress, "check A")
+        self.assertEqual(state.notes[-1].recorded_at, state.periods[1].ended_at)
+        store.mark_doing(self.b.id, expected_execution=state)
+        resumed = store.get_execution_state()
+        self.assertEqual(resumed.resume_context(resumed.current_task.id), state.resume_context(self.b.id))
+        store.mark_done(self.b.id)
+        store.mark_doing(self.a.id)
+        store.interrupt_task(self.a.id, interruption_note="   ")
+        state = store.get_execution_state()
+        self.assertEqual(len(state.notes), 3)
+        self.assertEqual(state.resume_context(self.a.id).progress, "check A")
+        store.mark_doing(self.a.id)
+        store.interrupt_task(self.a.id, interruption_note="finish review")
+        state = store.get_execution_state()
+        self.assertEqual(state.resume_context(self.a.id).progress, "finish review")
+        self.assertEqual(state.resume_context(self.a.id).interrupted_at, state.periods[-1].ended_at)
+
+    def test_resume_context_counts_only_time_working_on_that_task(self):
+        start = datetime(2026, 12, 1, 9, tzinfo=timezone.utc)
+        periods = (
+            ExecutionPeriod("a", "A", start, start + timedelta(minutes=10), ExecutionEnd.SWITCHED),
+            ExecutionPeriod("b", "B", start + timedelta(minutes=10), start + timedelta(hours=1), ExecutionEnd.COMPLETED),
+            ExecutionPeriod("a", "A", start + timedelta(hours=1), start + timedelta(minutes=75), ExecutionEnd.INTERRUPTED),
+        )
+        a = Task("A", id="a", status=TaskStatus.INTERRUPTED)
+        context = ExecutionState((a,), periods, None).resume_context(a.id)
+        self.assertEqual(context.elapsed_seconds, 25 * 60)
+        self.assertEqual(context.interrupted_at, periods[-1].ended_at)
+        self.assertIsNone(ExecutionState((a,), (), None).resume_context(a.id).interrupted_at)
+
+    def test_stale_dialog_cannot_interrupt_another_session_or_write_its_note(self):
+        self.store.mark_doing(self.a.id)
+        before = self.store.get_execution_state()
+        self.store.mark_doing(self.b.id)
+        self.store.mark_doing(self.a.id)
+        latest = self.store.get_execution_state()
+        args = dict(expected_execution=before, interruption_note="old session")
+        with self.assertRaises(TaskConflict):
+            self.store.add_task(Task("C"), activate=True, **args)
+        with self.assertRaises(TaskConflict):
+            self.store.mark_doing(self.b.id, **args)
+        with self.assertRaises(TaskConflict):
+            self.store.interrupt_task(self.a.id, **args)
+        self.assertEqual(self.store.get_execution_state(), latest)
+        self.store.mark_done(self.a.id)
+        idle = self.store.get_execution_state()
+        self.store.add_task(Task("D"), activate=True)
+        with self.assertRaises(TaskConflict):
+            self.store.mark_doing(self.b.id, expected_execution=idle)
+
     def test_add_task_only_changes_focus_when_requested(self):
         self.store.mark_doing(self.a.id)
         self.store.add_task(Task("Waiting", id="waiting"))
@@ -147,6 +207,27 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(reopened.notes[0].task_id, self.a.id)
         self.assertEqual([entry.title for entry in reopened.activity], ["任务删除", "补充进展", "开始执行"])
 
+    def test_description_and_note_are_saved_together_and_reject_stale_edits(self):
+        self.store.mark_doing(self.a.id)
+        original = self.store.get_execution_state()
+        self.store.supplement_task(self.a.id, "", description="初稿", expected_execution=original)
+        state = self.store.get_execution_state()
+        self.assertFalse(state.notes)
+        self.assertEqual(state.current_task.description, "初稿")
+        with self.assertRaises(TaskConflict):
+            self.store.supplement_task(self.a.id, "旧进展", description="冲突", expected_execution=original)
+        self.assertEqual(self.store.get_execution_state(), state)
+        self.store.supplement_task(self.a.id, "复查", description="更新说明", expected_execution=state)
+        updated = TaskStorage(self.path).get_execution_state()
+        self.assertEqual(updated.current_task.description, "更新说明")
+        self.assertEqual([n.text for n in updated.notes], ["复查"])
+        self.assertEqual(updated.periods, original.periods)
+        self.store.mark_doing(self.b.id)
+        self.store.mark_doing(self.a.id)
+        with self.assertRaises(TaskConflict):
+            self.store.supplement_task(self.a.id, "过期", expected_execution=updated)
+        self.assertEqual(self.store.get_execution_state().notes, updated.notes)
+
     def test_failed_switch_preserves_status_and_history(self):
         self.store.mark_doing(self.a.id)
         before = self.store.get_execution_state()
@@ -159,8 +240,9 @@ class ExecutionTests(unittest.TestCase):
 
         with patch.object(self.store, "_replace_json", side_effect=interrupted_commit):
             with self.assertRaisesRegex(OSError, "commit interrupted"):
-                self.store.mark_doing(self.b.id)
+                self.store.mark_doing(self.b.id, interruption_note="should not be saved")
         after = self.store.get_execution_state()
+        self.assertEqual(after.notes, before.notes)
         self.assertEqual(after.periods, before.periods)
         self.assertEqual(after.current_task.id, self.a.id)
         self.assertEqual(self.store.get_task_by_id(self.b.id).status, TaskStatus.PENDING)

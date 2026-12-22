@@ -1,0 +1,291 @@
+from datetime import date, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QToolButton
+
+from todo.desktop import NewTaskDialog, SwitchDialog, TaskDesktop, TaskInfoDialog
+from todo.desktop_report import DailyReportDialog, save_report
+from todo.models import Task
+from todo.storage import TaskStorage
+
+
+class DesktopTrayTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication(["test", "-platform", "offscreen"])
+        cls.app.setQuitOnLastWindowClosed(False)
+
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.window = TaskDesktop(TaskStorage(Path(directory.name) / "tasks.json"))
+        self.addCleanup(self.dispose_windows)
+        self.tray_available = self.enterContext(patch.object(self.window, "tray_available", return_value=True))
+        self.quit = self.enterContext(patch.object(self.app, "quit"))
+        self.window.show()
+        self.app.processEvents()
+
+    def dispose_windows(self):
+        # Drain Qt's deferred deletes on the GUI thread before threaded tests run.
+        self.window.poller.stop()
+        if self.window.floating:
+            self.window.floating.deleteLater()
+        self.window.deleteLater()
+        self.app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    def test_close_hides_both_windows_and_tray_click_restores_maximized(self):
+        self.window.showMaximized()
+        self.window.open_floating()
+        self.window.close()
+        self.app.processEvents()
+        self.assertTrue(self.window.minimized_to_tray)
+        self.assertFalse(self.window.isVisible())
+        self.assertFalse(self.window.floating.isVisible())
+        self.assertTrue(self.window.poller.isActive())
+        self.quit.assert_not_called()
+
+        self.window.tray.activated.emit(QSystemTrayIcon.ActivationReason.Trigger)
+        self.assertTrue(self.window.isVisible())
+        self.assertTrue(self.window.isMaximized())
+        self.assertFalse(self.window.minimized_to_tray)
+
+    def test_minimize_keeps_overlay_and_tray_exit_quits(self):
+        self.window.showMinimized()
+        self.app.processEvents()
+        self.assertFalse(self.window.isVisible())
+        self.assertTrue(self.window.floating.isVisible())
+        self.quit.assert_not_called()
+        menu = self.window.tray.contextMenu()
+        next(action for action in menu.actions() if action.text() == "退出").trigger()
+        self.quit.assert_called_once()
+        self.assertFalse(self.window.poller.isActive())
+        self.assertFalse(self.window.floating.isVisible())
+
+    def test_close_without_tray_keeps_taskbar_access(self):
+        self.tray_available.return_value = False
+        self.window.close()
+        self.app.processEvents()
+        self.assertFalse(self.window.minimized_to_tray)
+        self.assertTrue(self.window.isVisible())
+        self.assertTrue(self.window.isMinimized())
+        self.quit.assert_not_called()
+        self.window.show_main_window()
+        self.assertFalse(self.window.floating.isVisible())
+
+    def test_more_menu_exit_quits_even_with_tray_available(self):
+        more = next(b for b in self.window.findChildren(QToolButton) if b.text() == "更多")
+        next(action for action in more.menu().actions() if action.text() == "退出").trigger()
+        self.quit.assert_called_once()
+        self.assertFalse(self.window.isVisible())
+        self.assertFalse(self.window.poller.isActive())
+
+    def create_from_overlay(self, name, choice, progress=""):
+        overlay = self.window.floating
+        owners = []
+
+        def fill_dialog():
+            dialog = self.app.activeModalWidget()
+            if isinstance(dialog, NewTaskDialog):
+                owners.append(dialog.parentWidget())
+                dialog.name.setText(name)
+                if choice:
+                    getattr(dialog, choice).click()
+                    if progress:
+                        dialog.note.setPlainText(progress)
+                    dialog.save.click()
+                if dialog.isVisible():
+                    dialog.reject()
+
+        QTimer.singleShot(0, fill_dialog)
+        QTest.mouseClick(overlay.add_task, Qt.MouseButton.LeftButton)
+        self.app.processEvents()
+        self.assertEqual(owners, [overlay])
+        self.assertFalse(self.window.isVisible())
+        self.assertTrue(overlay.isVisible())
+
+    def test_overlay_add_only_preserves_timer_and_selects_new_task_by_id(self):
+        store = self.window.storage
+        store.add_task(Task("同名任务"))
+        current = store.add_task(Task("原任务"), activate=True)
+        self.window.refresh(force=True)
+        period = self.window.execution.active_period
+        self.window.showMinimized()
+        self.app.processEvents()
+        self.create_from_overlay("同名任务", "keep")
+        state = store.get_execution_state()
+        self.assertEqual(state.current_task.id, current.id)
+        self.assertEqual(state.active_period, period)
+        self.assertEqual(len(state.tasks), 3)
+        self.assertEqual(self.window.floating.tasks.currentData(), state.tasks[-1].id)
+        self.assertTrue(self.window.floating.switch.isEnabled())
+
+    def test_overlay_create_cancel_switch_complete_and_resume(self):
+        self.window.showMinimized()
+        self.app.processEvents()
+        overlay = self.window.floating
+        self.create_from_overlay("取消", None)
+        self.assertFalse(self.window.execution.tasks)
+        self.create_from_overlay("原任务", "activate")
+        original = self.window.execution.current_task
+        self.assertEqual(original.name, "原任务")
+        screen = overlay.screen().availableGeometry()
+        overlay.move(screen.left(), screen.bottom() + 1 - overlay.height())
+        self.create_from_overlay("插入任务", "activate")
+        self.assertEqual(self.window.execution.current_task.name, "插入任务")
+        self.assertTrue(overlay.resume.isVisible())
+        self.assertLessEqual(overlay.geometry().bottom(), screen.bottom())
+        self.assertEqual(self.window.resume_queue[0].id, original.id)
+        overlay.finish.click()
+        overlay.resume.go.click()
+        self.assertEqual(self.window.execution.current_task.id, original.id)
+        self.assertFalse(overlay.resume.isVisible())
+        self.assertFalse(self.window.isVisible())
+
+    def test_overlay_reminds_once_per_completion_and_preserves_the_chain(self):
+        self.window.showMinimized()
+        self.app.processEvents()
+        overlay = self.window.floating
+        self.create_from_overlay("A", "activate")
+        self.create_from_overlay("B", "activate", "下一步核对 A")
+        self.create_from_overlay("C", "activate", "下一步核对 B")
+        self.assertIn("B → A", overlay.resume.chain.full_text)
+        self.assertIn("下一步核对 B", overlay.resume.details.progress.full_text)
+        overlay.finish.click()
+        prompt = self.window.resume_prompt
+        self.assertTrue(prompt.isVisible())
+        self.window.refresh(force=True)
+        self.assertIs(self.window.resume_prompt, prompt)
+        prompt.go.click()
+        self.assertEqual(self.window.execution.current_task.name, "B")
+        self.assertIn("下一步核对 B", overlay.context.progress.full_text)
+        self.assertIn("下一步核对 A", overlay.resume.details.progress.full_text)
+        self.assertFalse(overlay.resume.chain.isVisible())
+        overlay.finish.click()
+        self.window.resume_prompt.reject()
+        self.window.refresh(force=True)
+        self.assertIsNone(self.window.resume_prompt)
+        self.assertIsNone(self.window.execution.current_task)
+        overlay.resume.go.click()
+        self.assertEqual(self.window.execution.current_task.name, "A")
+        self.assertFalse(self.window.isVisible())
+
+    def test_supplement_from_overlay_and_export_without_opening_dashboard(self):
+        self.window.showMinimized()
+        self.app.processEvents()
+        overlay = self.window.floating
+        self.assertFalse(overlay.info.isEnabled())
+        self.create_from_overlay("整理记录", "activate")
+        self.window.note_input.setPlainText("主窗口草稿")
+        seen = []
+
+        def edit():
+            dialog = self.app.activeModalWidget()
+            if isinstance(dialog, TaskInfoDialog):
+                seen.append(dialog.note.toPlainText())
+                dialog.description.setPlainText("客户资料")
+                dialog.note.setPlainText("第一轮访谈完成")
+                if len(seen) == 1:
+                    dialog.reject()
+                else:
+                    dialog.save.click()
+
+        QTimer.singleShot(0, edit)
+        overlay.info.click()
+        self.assertFalse(self.window.execution.notes)
+        self.assertEqual(self.window.execution.current_task.description, "")
+        QTimer.singleShot(0, edit)
+        overlay.info.click()
+        self.assertEqual(seen, ["主窗口草稿"] * 2)
+        self.assertEqual(self.window.execution.current_task.description, "客户资料")
+        self.assertEqual(self.window.execution.notes[0].text, "第一轮访谈完成")
+        self.assertEqual(self.window.note_input.toPlainText(), "")
+        state = self.window.execution
+        reports = []
+
+        def preview():
+            dialog = self.app.activeModalWidget()
+            if isinstance(dialog, DailyReportDialog):
+                reports.append((dialog.day, dialog.editor.toPlainText()))
+                dialog.editor.insertPlainText("仅用于预览")
+                dialog.reject()
+
+        QTimer.singleShot(0, preview)
+        overlay.report.click()
+        self.assertFalse(self.window.isVisible())
+        self.assertEqual(reports[0][0], date.today())
+        self.assertIn("第一轮访谈完成", reports[0][1])
+        self.assertNotIn("客户资料", reports[0][1])
+        self.window.show_main_window()
+        self.window.set_history_day(1)
+        QTimer.singleShot(0, preview)
+        self.window.export_report.click()
+        self.assertEqual(reports[1][0], date.today() - timedelta(days=1))
+        self.assertNotIn("第一轮访谈完成", reports[1][1])
+        self.assertEqual(self.window.storage.get_execution_state(), state)
+
+    def test_report_saves_pdf_and_utf8_text(self):
+        folder = self.window.storage.file_path.parent
+        text = "工作日报\n\n任务与进展\n1. 核对清单 <test>\n    10:20  已确认"
+        save_report(folder / "工作日报.txt", text)
+        self.assertEqual((folder / "工作日报.txt").read_text(encoding="utf-8"), text)
+        save_report(folder / "工作日报.pdf", text)
+        pdf = (folder / "工作日报.pdf").read_bytes()
+        self.assertTrue(pdf.startswith(b"%PDF"))
+        self.assertTrue(pdf.rstrip().endswith(b"%%EOF"))
+        with self.assertRaises(ValueError):
+            save_report(self.window.storage.file_path, text)
+
+    def test_interrupt_cancel_draft_and_resume_with_context(self):
+        store = self.window.storage
+        a = store.add_task(Task("A"), activate=True)
+        self.window.refresh(force=True)
+        self.window.note_input.setPlainText("检查最后一页")
+        seen = []
+
+        def fill():
+            dialog = self.app.activeModalWidget()
+            if isinstance(dialog, SwitchDialog):
+                seen.append(dialog.note.toPlainText())
+                if len(seen) == 1:
+                    dialog.reject()
+                else:
+                    dialog.save.click()
+
+        QTimer.singleShot(0, fill)
+        self.window.interrupt.click()
+        self.assertEqual(store.get_execution_state().current_task.id, a.id)
+        self.assertFalse(store.get_execution_state().notes)
+        QTimer.singleShot(0, fill)
+        self.window.interrupt.click()
+        self.assertEqual(seen, ["检查最后一页"] * 2)
+        self.assertIsNone(self.window.resume_prompt)
+        self.assertNotIn(a.id, self.window.note_drafts)
+        self.window.resume_card.go.click()
+        self.assertIn("检查最后一页", self.window.current_context.progress.full_text)
+        self.assertIn("累计", self.window.current_context.timing.full_text)
+
+    def test_external_switch_invalidates_open_prompt_and_tray_only_notifies_once(self):
+        store = self.window.storage
+        store.add_task(Task("A"), activate=True)
+        b = store.add_task(Task("B"), activate=True)
+        self.window.refresh(force=True)
+        store.mark_done(b.id)
+        self.window.poll()
+        self.assertTrue(self.window.resume_prompt.isVisible())
+        c = store.add_task(Task("C"), activate=True)
+        self.window.refresh(force=True)
+        self.assertIsNone(self.window.resume_prompt)
+        self.window.close()
+        with patch.object(self.window.tray, "supportsMessages", return_value=True), \
+                patch.object(self.window.tray, "showMessage") as notify:
+            store.mark_done(c.id)
+            self.window.refresh(force=True)
+            self.window.refresh(force=True)
+            notify.assert_called_once()
+        self.assertFalse(self.window.isVisible())
+        self.assertIsNone(self.window.resume_prompt)

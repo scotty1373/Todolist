@@ -63,6 +63,22 @@ class _Snapshot:
             return self.periods[-1]
         return None
 
+    def check_execution(self, expected: ExecutionState | None) -> None:
+        if expected is not None and (
+            len(self.periods) != len(expected.periods) or self.periods[-1:] != expected.periods[-1:]
+        ):
+            raise TaskConflict("执行任务已变更，请确认当前任务后重试")
+
+    def interruption_notes(self, text: str, ended_at: datetime) -> tuple[ProgressNote, ...]:
+        message = text.strip()
+        if not message:
+            return self.notes
+        active = self.active
+        if not active:
+            raise TaskConflict("没有正在执行的任务，无法保存中断进展")
+        name = next(task["name"] for task in self.tasks if task["id"] == active.task_id)
+        return (*self.notes, ProgressNote(active.task_id, name, message, ended_at))
+
     def to_json(self) -> list | dict:
         if not self.periods and not self.notes:
             return self.tasks
@@ -345,7 +361,10 @@ class TaskStorage:
 
         return self.update_task_fields(task_id, changes, exact=expected_start is not None)
 
-    def add_task(self, task: Task, *, activate: bool = False) -> Task:
+    def add_task(
+        self, task: Task, *, activate: bool = False, interruption_note: str = "",
+        expected_execution: ExecutionState | None = None,
+    ) -> Task:
         """Add a new task."""
         with self._locked():
             snapshot = self._read_snapshot()
@@ -363,7 +382,8 @@ class TaskStorage:
             validate_time_window(task.start_time, task.end_time)
             updated = replace(snapshot, tasks=[*tasks, task.to_dict()])
             if activate:
-                updated = self._activate_task(updated, len(tasks), task)
+                snapshot.check_execution(expected_execution)
+                updated = self._activate_task(updated, len(tasks), task, interruption_note)
             self._write_snapshot(updated, snapshot)
         return task
 
@@ -458,15 +478,36 @@ class TaskStorage:
         """Mark a task as done."""
         return self.update_task_fields(task_id, {"status": TaskStatus.DONE}, exact=exact)
 
-    def interrupt_task(self, task_id: str, *, exact: bool = False) -> Task:
-        return self.update_task_fields(
-            task_id, {"status": TaskStatus.INTERRUPTED}, expected={"status": TaskStatus.DOING}, exact=exact
-        )
+    def interrupt_task(
+        self, task_id: str, *, exact: bool = False, interruption_note: str = "",
+        expected_execution: ExecutionState | None = None,
+    ) -> Task:
+        with self._locked():
+            snapshot = self._read_snapshot()
+            snapshot.check_execution(expected_execution)
+            index = self._find_index(snapshot.tasks, task_id, exact=exact)
+            if index is None:
+                raise TaskNotFound(f"Task not found: {task_id}")
+            task = Task.from_dict(snapshot.tasks[index])
+            if not snapshot.active or snapshot.active.task_id != task.id:
+                raise TaskConflict("当前执行任务已变更，请确认后重试")
+            periods = self._end_period(snapshot, task.id, ExecutionEnd.INTERRUPTED)
+            notes = snapshot.interruption_notes(interruption_note, periods[-1].ended_at)
+            task.status = TaskStatus.INTERRUPTED
+            task.update_timestamp()
+            records = snapshot.tasks.copy()
+            records[index] = task.to_dict()
+            self._write_snapshot(_Snapshot(records, periods, notes), snapshot)
+            return task
 
-    def mark_doing(self, task_id: str, *, exact: bool = False, allow_completed: bool = True) -> Task:
+    def mark_doing(
+        self, task_id: str, *, exact: bool = False, allow_completed: bool = True,
+        interruption_note: str = "", expected_execution: ExecutionState | None = None,
+    ) -> Task:
         """Activate a task and atomically interrupt the previous execution."""
         with self._locked():
             snapshot = self._read_snapshot()
+            snapshot.check_execution(expected_execution)
             index = self._find_index(snapshot.tasks, task_id, exact=exact)
             if index is None:
                 raise TaskNotFound(f"Task not found: {task_id}")
@@ -477,10 +518,10 @@ class TaskStorage:
             if active and active.task_id == task.id:
                 return task
 
-            self._write_snapshot(self._activate_task(snapshot, index, task), snapshot)
+            self._write_snapshot(self._activate_task(snapshot, index, task, interruption_note), snapshot)
             return task
 
-    def _activate_task(self, snapshot: _Snapshot, index: int, task: Task) -> _Snapshot:
+    def _activate_task(self, snapshot: _Snapshot, index: int, task: Task, interruption_note: str) -> _Snapshot:
         now = datetime.now(timezone.utc)
         if snapshot.periods:
             latest = snapshot.periods[-1]
@@ -495,22 +536,46 @@ class TaskStorage:
                 records[position] = {**record, "status": TaskStatus.INTERRUPTED.value,
                                      "updated_at": task.updated_at.isoformat()}
         records[index] = task.to_dict()
-        return replace(snapshot, tasks=records, periods=(*periods, ExecutionPeriod(task.id, task.name, now)))
+        notes = snapshot.interruption_notes(interruption_note, now)
+        return _Snapshot(records, (*periods, ExecutionPeriod(task.id, task.name, now)), notes)
 
     def add_progress(self, task_id: str, text: str) -> ProgressNote:
-        message = text.strip()
-        if not message:
+        if not text.strip():
             raise ValueError("请填写进展后再保存")
+        note = self.supplement_task(task_id, text)
+        assert note is not None
+        return note
+
+    def supplement_task(
+        self, task_id: str, text: str, *, description: str | None = None,
+        expected_execution: ExecutionState | None = None,
+    ) -> ProgressNote | None:
+        """Save the description and optional progress together without restarting the timer."""
+        message = text.strip()
         with self._locked():
             snapshot = self._read_snapshot()
+            snapshot.check_execution(expected_execution)
             active = snapshot.active
             if not active or active.task_id != task_id:
                 raise TaskConflict("当前执行任务已变更，请切回该任务后再保存进展")
             index = self._find_index(snapshot.tasks, task_id, exact=True)
-            note = ProgressNote(
-                task_id, snapshot.tasks[index]["name"], message, max(datetime.now(timezone.utc), active.started_at),
-            )
-            self._write_snapshot(replace(snapshot, notes=(*snapshot.notes, note)), snapshot)
+            task = Task.from_dict(snapshot.tasks[index])
+            updated = snapshot
+            if description is not None and description != task.description:
+                if expected_execution and (not expected_execution.current_task
+                                           or task.description != expected_execution.current_task.description):
+                    raise TaskConflict("任务说明已被修改，请重新打开后再保存")
+                task.description = description
+                task.update_timestamp()
+                records = snapshot.tasks.copy()
+                records[index] = task.to_dict()
+                updated = replace(updated, tasks=records)
+            note = None
+            if message:
+                note = ProgressNote(task_id, task.name, message, max(datetime.now(timezone.utc), active.started_at))
+                updated = replace(updated, notes=(*snapshot.notes, note))
+            if updated is not snapshot:
+                self._write_snapshot(updated, snapshot)
             return note
 
     def mark_reminded(self, task_id: str, *, expected_start: datetime | None = None) -> Task:

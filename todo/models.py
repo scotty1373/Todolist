@@ -214,6 +214,16 @@ class ExecutionDayRecord:
     def elapsed_seconds(self, now: datetime) -> float:
         return max(0, ((self.ended_at or now) - self.started_at).total_seconds())
 
+    @property
+    def status_label(self) -> str:
+        if self.end_reason == ExecutionEnd.COMPLETED:
+            return "已完成"
+        if self.end_reason in (ExecutionEnd.SWITCHED, ExecutionEnd.INTERRUPTED):
+            return "已中断"
+        if self.end_reason == ExecutionEnd.DELETED:
+            return "任务删除"
+        return "进行中" if self.ended_at is None else "跨日继续"
+
 
 @dataclass(frozen=True)
 class ProgressNote:
@@ -248,6 +258,13 @@ class ExecutionActivity:
 
 
 @dataclass(frozen=True)
+class ResumeContext:
+    interrupted_at: datetime | None
+    elapsed_seconds: float
+    progress: str
+
+
+@dataclass(frozen=True)
 class ExecutionState:
     tasks: tuple[Task, ...]
     periods: tuple[ExecutionPeriod, ...]
@@ -257,6 +274,28 @@ class ExecutionState:
     @property
     def active_period(self) -> ExecutionPeriod | None:
         return self.periods[-1] if self.current_task else None
+
+    def resume_context(self, task_id: str) -> ResumeContext | None:
+        """Describe the last interruption, excluding the newly started session."""
+        task = next((task for task in self.tasks if task.id == task_id), None)
+        if not task or task.status not in (TaskStatus.INTERRUPTED, TaskStatus.DOING):
+            return None
+        last = None
+        elapsed = 0.0
+        for period in self.periods:
+            if period.task_id == task.id and period.ended_at is not None:
+                last = period
+                elapsed += period.elapsed_seconds(period.ended_at)
+        if last and last.end_reason not in (ExecutionEnd.SWITCHED, ExecutionEnd.INTERRUPTED):
+            return None
+        if not last and task.status != TaskStatus.INTERRUPTED:
+            return None
+        interrupted_at = last.ended_at if last else None
+        progress = next((
+            note.text for note in reversed(self.notes)
+            if note.task_id == task.id and (not interrupted_at or note.recorded_at <= interrupted_at)
+        ), "")
+        return ResumeContext(interrupted_at, elapsed, progress)
 
     def records_for_day(
         self, day: date, now: datetime, *, zone: tzinfo | None = None,
