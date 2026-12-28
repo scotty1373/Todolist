@@ -1621,9 +1621,8 @@ class TaskDesktop(QMainWindow):
                     self.resume_prompt.reject()
                 self.restore_maximized = bool(event.oldState() & Qt.WindowState.WindowMaximized)
                 QTimer.singleShot(0, self.show_floating_when_minimized)
-            elif self.floating_for_minimize:
-                self.floating_for_minimize = False
-                self.floating.hide()
+            else:
+                self.hide_automatic_floating()
         elif event.type() == QEvent.Type.ActivationChange and self.isActiveWindow() and hasattr(self, "progress_question"):
             self.ask_for_progress()
 
@@ -1634,15 +1633,27 @@ class TaskDesktop(QMainWindow):
     def show_floating_when_minimized(self) -> None:
         if not self.isMinimized() or not self.isVisible():
             return
+        self.background_with_floating()
+
+    def background_with_floating(self) -> None:
         if self.tray_available():
             self.minimized_to_tray = True
             self.hide()
-        if self.floating is None or not self.floating.isVisible():
-            self.open_floating(automatic=True)
+        elif not self.isMinimized():
+            self.showMinimized()
+            return
+        self.open_floating(automatic=True)
+
+    def hide_automatic_floating(self) -> None:
+        if self.floating_for_minimize:
+            self.floating_for_minimize = False
+            self.floating.hide()
 
     def show_main_window(self) -> None:
         maximized = self.isMaximized() or (self.minimized_to_tray and self.restore_maximized)
         self.minimized_to_tray = False
+        # Closing to the tray hides the window without changing its Qt window state.
+        self.hide_automatic_floating()
         if maximized:
             self.showMaximized()
         else:
@@ -1672,16 +1683,9 @@ class TaskDesktop(QMainWindow):
         event.ignore()
         if self.resume_prompt:
             self.resume_prompt.reject()
-        if not self.tray_available():
-            self.showMinimized()
-            return
         if not self.isMinimized():
             self.restore_maximized = self.isMaximized()
-        self.minimized_to_tray = True
-        self.hide()
-        self.floating_for_minimize = False
-        if self.floating:
-            self.floating.hide()
+        self.background_with_floating()
 
     def quit_application(self) -> None:
         self.poller.stop()

@@ -7,7 +7,7 @@ from unittest.mock import patch
 from PySide6.QtCore import QEvent, QPoint, QSettings, Qt, QTimer
 from PySide6.QtGui import QKeySequence
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QToolButton
+from PySide6.QtWidgets import QApplication, QPushButton, QSystemTrayIcon, QToolButton
 
 from todo.desktop import NewTaskDialog, SwitchDialog, TaskDesktop, TaskInfoDialog
 from todo.desktop_report import DailyReportDialog, save_report
@@ -40,14 +40,16 @@ class DesktopTrayTests(unittest.TestCase):
         self.window.deleteLater()
         self.app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
-    def test_close_hides_both_windows_and_tray_click_restores_maximized(self):
+    def test_close_keeps_top_handle_and_tray_click_restores_maximized(self):
         self.window.showMaximized()
-        self.window.open_floating()
         self.window.close()
         self.app.processEvents()
         self.assertTrue(self.window.minimized_to_tray)
         self.assertFalse(self.window.isVisible())
-        self.assertFalse(self.window.floating.isVisible())
+        overlay = self.window.floating
+        self.assertTrue(overlay.isVisible())
+        self.assertEqual(overlay.geometry(), overlay.handle_rect())
+        self.assertTrue(overlay.windowHandle().flags() & Qt.WindowType.WindowTransparentForInput)
         self.assertTrue(self.window.poller.isActive())
         self.quit.assert_not_called()
 
@@ -55,6 +57,21 @@ class DesktopTrayTests(unittest.TestCase):
         self.assertTrue(self.window.isVisible())
         self.assertTrue(self.window.isMaximized())
         self.assertFalse(self.window.minimized_to_tray)
+        self.assertFalse(overlay.isVisible())
+
+    def test_close_and_restore_from_overlay_reuses_handle(self):
+        self.window.close()
+        overlay = self.window.floating
+        for _ in range(2):
+            self.assertTrue(overlay.isVisible())
+            overlay.reveal(immediate=True)
+            main = next(b for b in overlay.findChildren(QPushButton) if b.text() == "主窗口")
+            main.click()
+            self.assertTrue(self.window.isVisible())
+            self.assertFalse(overlay.isVisible())
+            self.window.close()
+            self.assertIs(self.window.floating, overlay)
+            self.assertEqual(overlay.geometry(), overlay.handle_rect())
 
     def test_minimize_keeps_overlay_and_tray_exit_quits(self):
         self.window.showMinimized()
@@ -167,7 +184,9 @@ class DesktopTrayTests(unittest.TestCase):
             QTest.qWait(220)
         self.assertEqual(overlay.openness, 1.0)
         self.window.close()
-        self.assertFalse(overlay.isVisible())
+        self.assertTrue(overlay.isVisible())
+        self.assertEqual(overlay.geometry(), overlay.handle_rect())
+        self.assertFalse(overlay.expanded)
         self.assertFalse(overlay.collapse_timer.isActive())
 
     def test_dock_choice_is_persisted_and_free_panel_can_move(self):
@@ -193,6 +212,7 @@ class DesktopTrayTests(unittest.TestCase):
         self.assertFalse(self.window.minimized_to_tray)
         self.assertTrue(self.window.isVisible())
         self.assertTrue(self.window.isMinimized())
+        self.assertTrue(self.window.floating.isVisible())
         self.quit.assert_not_called()
         self.window.show_main_window()
         self.assertFalse(self.window.floating.isVisible())
@@ -498,6 +518,7 @@ class DesktopTrayTests(unittest.TestCase):
         self.window.refresh(force=True)
         self.assertIsNone(self.window.resume_prompt)
         self.window.close()
+        self.window.floating.close()
         with patch.object(self.window.tray, "supportsMessages", return_value=True), \
                 patch.object(self.window.tray, "showMessage") as notify:
             store.mark_done(c.id)

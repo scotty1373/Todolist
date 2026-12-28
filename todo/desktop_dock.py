@@ -104,7 +104,10 @@ class DockablePanel(QWidget):
     def present(self, automatic):
         screen = None if self.docked or self.free_position is None else QApplication.screenAt(self.free_position)
         self.area = (screen or self.board.screen()).availableGeometry()
-        if not self.isVisible():
+        if not self.isVisible() or automatic:
+            self.animation.stop()
+            self.collapse_timer.stop()
+            self.edge_hover.stop()
             self.expanded = False
             self.openness = 0.0
         self.layout_panel()
