@@ -86,26 +86,17 @@ class Shortcuts(QObject):
         self.load_error = False
         self.changed.emit()
 
-    def bind(self, owner, command, callback, *, button=None, hint=None):
-        binding = CommandShortcut(owner, self, command, button, hint)
+    def bind(self, owner, command, callback):
+        binding = CommandShortcut(owner, self, command)
         binding.activated.connect(callback)
-
-    def bind_save(self, dialog, actions):
-        hint = QLabel()
-        hint.setProperty("role", "muted")
-        actions.addWidget(hint)
-        self.bind(dialog, "save", dialog.save.click, button=dialog.save, hint=hint)
 
 
 class CommandShortcut(QShortcut):
-    def __init__(self, owner, settings, command, button, hint):
+    def __init__(self, owner, settings, command):
         super().__init__(owner)
         self.setAutoRepeat(False)
         self.settings = settings
         self.command = command
-        self.button = button
-        self.hint = hint
-        self.description = (button.toolTip() or button.text()) if button else ""
         self.refresh()
         settings.changed.connect(self.refresh)
 
@@ -116,10 +107,6 @@ class CommandShortcut(QShortcut):
         if self.command == "save":
             sequences.extend(QKeySequence(key) for key in SAVE_ALIASES)
         self.setKeys(sequences)
-        if self.button:
-            self.button.setToolTip(f"{self.description}（{value}）")
-        if self.hint:
-            self.hint.setText(f"{value} / Ctrl+Enter")
 
 
 class ShortcutDialog(QDialog):
@@ -175,7 +162,7 @@ class ShortcutDialog(QDialog):
         actions.addWidget(self.save)
         self.save.setFocus()
         self.check()
-        settings.bind(self, "save", self.save.click, button=self.save)
+        settings.bind(self, "save", self.save.click)
         available = owner.screen().availableGeometry()
         self.resize(min(440, available.width() - 24), min(fields.sizeHint().height() + 140, available.height() - 64))
 

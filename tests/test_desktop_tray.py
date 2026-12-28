@@ -7,7 +7,7 @@ from unittest.mock import patch
 from PySide6.QtCore import QEvent, QPoint, QSettings, Qt, QTimer
 from PySide6.QtGui import QKeySequence
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPushButton, QSystemTrayIcon, QToolButton
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QSystemTrayIcon, QToolButton, QWidget
 
 from todo.desktop import NewTaskDialog, SwitchDialog, TaskDesktop, TaskInfoDialog
 from todo.desktop_report import DailyReportDialog, save_report
@@ -268,7 +268,8 @@ class DesktopTrayTests(unittest.TestCase):
         QTest.keyClick(dialog.save, Qt.Key.Key_S, ctrl)
         self.assertFalse(dialog.isVisible())
         self.assertEqual(Shortcuts(self.window.storage.file_path).keys["save"], "Ctrl+J")
-        self.assertIn("Ctrl+J", self.window.save_note.text())
+        self.assertEqual(self.window.save_note.text(), "保存进展")
+        self.assertNotIn("Ctrl+J", self.window.save_note.toolTip())
         overlay.activateWindow()
         self.app.processEvents()
         seen = []
@@ -287,6 +288,27 @@ class DesktopTrayTests(unittest.TestCase):
         QTest.keyClick(overlay, Qt.Key.Key_E, ctrl)
         self.assertEqual(seen, [True])
         self.assertEqual(self.window.execution.notes[0].text, "悬浮窗新增进展")
+
+    def test_shortcut_keys_are_only_displayed_in_settings(self):
+        self.window.storage.add_task(Task("任务"), activate=True)
+        self.window.refresh(force=True)
+        self.window.open_floating()
+        overlay = self.window.floating
+        current = self.window.execution.current_task
+        create = NewTaskDialog(self.window, current)
+        switch = SwitchDialog(self.window, current, "")
+        info = TaskInfoDialog(overlay, self.window.execution, "")
+        report = DailyReportDialog(overlay, date.today(), "日报")
+        self.assertEqual((create.keep.text(), create.activate.text()), ("只加入任务列表", "切换到新任务"))
+        self.assertEqual((report.txt.text(), report.pdf.text()), ("保存 TXT", "导出 PDF"))
+        self.assertEqual(overlay.info.toolTip(), "记录本次进展或修改任务说明")
+        for view in (self.window, overlay, create, switch, info, report):
+            for widget in view.findChildren(QWidget):
+                self.assertNotIn("Ctrl+", widget.toolTip())
+                if isinstance(widget, (QPushButton, QLabel)):
+                    self.assertNotIn("Ctrl+", widget.text())
+        more = next(b for b in self.window.findChildren(QToolButton) if b.text() == "更多")
+        self.assertIn("快捷键设置…", [action.text() for action in more.menu().actions()])
 
     def test_shortcut_conflicts_cancel_reset_and_invalid_config(self):
         settings = self.window.shortcuts

@@ -402,7 +402,6 @@ def interruption_field(dialog, content, current: Task, draft: str) -> QPlainText
     editor = QPlainTextEdit()
     editor.setAccessibleName(f"中断进展 · {current.name}")
     editor.setPlaceholderText("做到哪里了？接下来要做什么？")
-    editor.setToolTip("可留空，按 Ctrl+Enter 确认")
     editor.setFixedHeight(max(68, editor.fontMetrics().lineSpacing() * 2 + 24))
     editor.setPlainText(draft)
     editor.setTabChangesFocus(True)
@@ -425,8 +424,7 @@ class NewTaskDialog(QDialog):
         self.keep = QRadioButton("只加入任务列表")
         self.activate = QRadioButton("切换到新任务" if current else "立即开始执行")
         for choice, key in ((self.keep, "keep"), (self.activate, "activate")):
-            parent.shortcuts.bind(self, key, choice.click, button=choice)
-            choice.setText(f"{choice.text()}    {parent.shortcuts.keys[key]}")
+            parent.shortcuts.bind(self, key, choice.click)
             content.addWidget(choice)
         self.save = button("保存任务", self.accept, "primary")
         self.note = None
@@ -436,7 +434,7 @@ class NewTaskDialog(QDialog):
             self.activate.toggled.connect(self.note.setEnabled)
 
         actions = layout(horizontal=True)
-        parent.shortcuts.bind_save(self, actions)
+        parent.shortcuts.bind(self, "save", self.save.click)
         actions.addStretch()
         actions.addWidget(button("取消", self.reject, "quiet"))
         self.save.setDefault(True)
@@ -482,7 +480,7 @@ class SwitchDialog(QDialog):
             self.save.setText("中断任务")
         self.note = interruption_field(self, content, current, draft) if current else None
         actions = layout(horizontal=True)
-        parent.shortcuts.bind_save(self, actions)
+        parent.shortcuts.bind(self, "save", self.save.click)
         actions.addStretch()
         actions.addWidget(button("取消", self.reject, "quiet"))
         self.save.setDefault(True)
@@ -524,7 +522,7 @@ class TaskInfoDialog(QDialog):
         content.addWidget(self.description)
         actions = layout(horizontal=True)
         self.save = button("保存", self.accept, "primary")
-        overlay.shortcuts.bind_save(self, actions)
+        overlay.shortcuts.bind(self, "save", self.save.click)
         actions.addStretch()
         actions.addWidget(button("取消", self.reject, "quiet"))
         actions.addWidget(self.save)
@@ -622,7 +620,7 @@ class FloatingFocus(DockablePanel):
         self.feedback.timeout.connect(lambda: self.info.setText("补充信息"))
         for command, control in (("new", self.add_task), ("progress", self.info), ("report", self.report),
                                  ("resume", self.resume.go), ("finish", self.finish), ("interrupt", self.interrupt)):
-            self.shortcuts.bind(self, command, control.click, button=control)
+            self.shortcuts.bind(self, command, control.click)
         self.shortcuts.bind(self, "switch", lambda: board.choose_task(owner=self))
         settings = QShortcut(QKeySequence(SETTINGS_KEY), self)
         settings.activated.connect(lambda: board.edit_shortcuts(self))
@@ -751,7 +749,7 @@ class TaskDesktop(QMainWindow):
         more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         controls = QMenu(more)
         controls.addAction(self.dock_action)
-        controls.addAction("快捷键设置…\tCtrl+,", lambda: self.edit_shortcuts(self))
+        controls.addAction("快捷键设置…", lambda: self.edit_shortcuts(self))
         controls.addAction("导出今日日报", lambda: self.show_report(self))
         controls.addAction("打开 Web 日程", lambda: self.open_in_web(None))
         controls.addAction("导入旧任务…", self.import_tasks)
@@ -785,17 +783,11 @@ class TaskDesktop(QMainWindow):
         for command, control in (("new", self.add_task), ("progress", self.note_button),
                                  ("switch", self.switch_other), ("resume", self.resume_card.go),
                                  ("finish", self.finish), ("interrupt", self.interrupt)):
-            self.shortcuts.bind(self, command, control.click, button=control)
+            self.shortcuts.bind(self, command, control.click)
         self.shortcuts.bind(self, "report", lambda: self.show_report(self))
-        self.shortcuts.bind(self, "save", self.save_visible_progress, button=self.save_note)
+        self.shortcuts.bind(self, "save", self.save_visible_progress)
         settings = QShortcut(QKeySequence(SETTINGS_KEY), self)
         settings.activated.connect(lambda: self.edit_shortcuts(self))
-        self.shortcuts.changed.connect(self.update_shortcut_hints)
-        self.update_shortcut_hints()
-
-    def update_shortcut_hints(self):
-        self.quick_add.setToolTip(self.add_task.toolTip())
-        self.save_note.setText(f"保存进展  {self.shortcuts.keys['save']}")
 
     def save_visible_progress(self):
         if self.progress_editor.isVisible():

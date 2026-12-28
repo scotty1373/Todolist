@@ -98,10 +98,8 @@ class DailyReportDialog(QDialog):
         self.pdf = QPushButton("导出 PDF")
         self.pdf.setProperty("kind", "primary")
         self.pdf.clicked.connect(lambda: self.export("pdf"))
-        parent.shortcuts.bind(self, "save", self.txt.click, button=self.txt)
-        parent.shortcuts.bind(self, "pdf", self.pdf.click, button=self.pdf)
-        self.txt.setText(f"保存 TXT  {parent.shortcuts.keys['save']}")
-        self.pdf.setText(f"导出 PDF  {parent.shortcuts.keys['pdf']}")
+        parent.shortcuts.bind(self, "save", self.txt.click)
+        parent.shortcuts.bind(self, "pdf", self.pdf.click)
         for action in (self.copy, self.txt, self.pdf):
             actions.addWidget(action)
         self.editor.textChanged.connect(self.update_actions)
