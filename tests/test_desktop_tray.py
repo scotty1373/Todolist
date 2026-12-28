@@ -89,7 +89,7 @@ class DesktopTrayTests(unittest.TestCase):
         self.assertTrue(overlay.panel.isVisible())
         self.assertTrue(overlay.resume.isVisible())
         self.assertGreater(overlay.height(), compact.height())
-        self.assertEqual(overlay.y(), area.top() + overlay.PANEL_OFFSET)
+        self.assertEqual(overlay.y(), compact.top())
         self.assertFalse(self.window.isVisible())
         with patch("todo.desktop_dock.QCursor.pos", return_value=area.bottomLeft()):
             overlay.collapse_if_idle()
@@ -117,7 +117,8 @@ class DesktopTrayTests(unittest.TestCase):
             cursor.return_value = edge
             QTest.qWait(760)
             self.assertTrue(overlay.panel.isVisible())
-            self.assertEqual(overlay.y(), overlay.area.top() + 48)
+            self.assertEqual(overlay.y(), overlay.area.top())
+            self.assertTrue(overlay.geometry().contains(edge))
             self.assertFalse(overlay.windowHandle().flags() & transparent)
             overlay.collapse_if_idle()
             self.assertTrue(overlay.expanded)

@@ -13,7 +13,6 @@ class DockablePanel(QWidget):
     PANEL_WIDTH = 400
     HANDLE_WIDTH = 104
     HANDLE_HEIGHT = 4
-    PANEL_OFFSET = 48
 
     def __init__(self, board):
         super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
@@ -60,15 +59,9 @@ class DockablePanel(QWidget):
             self.check_edge()
 
     def check_edge(self):
-        if not self.docked or not self.isVisible():
+        if not self.docked or not self.isVisible() or self.openness or self.expanded:
             return
-        at_edge = self.handle_rect().contains(QCursor.pos())
-        if self.openness or self.expanded:
-            # Give the pointer time to cross the gap between the edge and the panel.
-            if self.expanded and at_edge:
-                self.collapse_timer.start()
-            return
-        if at_edge and not QApplication.mouseButtons():
+        if self.handle_rect().contains(QCursor.pos()) and not QApplication.mouseButtons():
             if not self.edge_hover.isActive():
                 self.edge_hover.start()
         else:
@@ -156,7 +149,7 @@ class DockablePanel(QWidget):
             h = top + round((height + 2) * fraction)
             self.panel.setGeometry((w - width) // 2 + 2, top, width - 4, height)
             self.panel.show()
-            self.setGeometry(area.left() + (area.width() - w) // 2, area.top() + self.PANEL_OFFSET, w, h)
+            self.setGeometry(area.left() + (area.width() - w) // 2, area.top(), w, h)
             self.set_click_through(False)
         else:
             self.panel.setGeometry(3, 3, width - 6, height)
@@ -210,7 +203,7 @@ class DockablePanel(QWidget):
     def collapse_if_idle(self):
         if not self.docked or not self.isVisible() or self.geometry().contains(QCursor.pos()):
             return
-        if (self.handle_rect().contains(QCursor.pos()) or QApplication.activeModalWidget() or QApplication.activePopupWidget()
+        if (QApplication.activeModalWidget() or QApplication.activePopupWidget()
                 or self.board.resume_prompt or QApplication.mouseButtons()):
             self.collapse_timer.start()
             return
