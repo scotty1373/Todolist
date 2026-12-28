@@ -4,12 +4,14 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QSettings, Qt, QTimer
+from PySide6.QtGui import QKeySequence
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QToolButton
 
 from todo.desktop import NewTaskDialog, SwitchDialog, TaskDesktop, TaskInfoDialog
 from todo.desktop_report import DailyReportDialog, save_report
+from todo.desktop_shortcuts import DEFAULTS, ShortcutDialog, Shortcuts
 from todo.models import Task
 from todo.storage import TaskStorage
 
@@ -66,6 +68,123 @@ class DesktopTrayTests(unittest.TestCase):
         self.assertFalse(self.window.poller.isActive())
         self.assertFalse(self.window.floating.isVisible())
 
+    def test_top_bar_tracks_execution_and_collapses_to_its_own_hit_area(self):
+        store = self.window.storage
+        store.add_task(Task("A"), activate=True)
+        store.add_task(Task("B"), activate=True)
+        self.window.refresh(force=True)
+        self.window.showMinimized()
+        self.app.processEvents()
+        overlay = self.window.floating
+        area = overlay.screen().availableGeometry()
+        self.assertTrue(overlay.docked)
+        self.assertFalse(overlay.panel.isVisible())
+        self.assertEqual(overlay.y(), area.top())
+        self.assertLessEqual(abs(overlay.geometry().center().x() - area.center().x()), 1)
+        self.assertEqual((overlay.title, overlay.pending), ("B", 1))
+        self.assertEqual(overlay.elapsed, self.window.elapsed.text())
+        compact = overlay.geometry()
+        overlay.reveal()
+        QTest.qWait(230)
+        self.assertTrue(overlay.panel.isVisible())
+        self.assertTrue(overlay.resume.isVisible())
+        self.assertGreater(overlay.height(), compact.height())
+        self.assertEqual(overlay.y(), area.top() + overlay.PANEL_OFFSET)
+        self.assertFalse(self.window.isVisible())
+        with patch("todo.desktop_dock.QCursor.pos", return_value=area.bottomLeft()):
+            overlay.collapse_if_idle()
+            QTest.qWait(210)
+        self.assertEqual(overlay.geometry(), compact)
+        self.assertFalse(overlay.panel.isVisible())
+
+    def test_docked_handle_passes_clicks_and_only_opens_after_hover(self):
+        self.window.open_floating()
+        overlay = self.window.floating
+        edge = overlay.geometry().center()
+        edge.setY(overlay.area.top() + 1)
+        transparent = Qt.WindowType.WindowTransparentForInput
+        with patch("todo.desktop_dock.QCursor.pos", return_value=edge) as cursor:
+            self.assertTrue(overlay.edge_timer.isActive())
+            self.assertEqual((overlay.width(), overlay.height()), (104, 4))
+            self.assertTrue(overlay.windowHandle().flags() & transparent)
+            overlay.check_edge()
+            self.assertTrue(overlay.edge_hover.isActive())
+            cursor.return_value = edge + QPoint(0, 16)
+            overlay.check_edge()
+            self.assertFalse(overlay.edge_hover.isActive())
+            overlay.open_from_edge()
+            self.assertFalse(overlay.expanded)
+            cursor.return_value = edge
+            QTest.qWait(760)
+            self.assertTrue(overlay.panel.isVisible())
+            self.assertEqual(overlay.y(), overlay.area.top() + 48)
+            self.assertFalse(overlay.windowHandle().flags() & transparent)
+            overlay.collapse_if_idle()
+            self.assertTrue(overlay.expanded)
+            cursor.return_value = overlay.area.bottomLeft()
+            overlay.collapse_if_idle()
+            QTest.qWait(220)
+            self.assertTrue(overlay.windowHandle().flags() & transparent)
+            self.assertEqual(overlay.geometry(), overlay.handle_rect())
+
+    def test_handle_stops_watching_when_hidden_or_floating_and_restarts_on_dock(self):
+        self.window.open_floating()
+        overlay = self.window.floating
+        transparent = Qt.WindowType.WindowTransparentForInput
+        with patch("todo.desktop_dock.QCursor.pos", return_value=overlay.geometry().center()):
+            overlay.check_edge()
+            self.assertTrue(overlay.edge_hover.isActive())
+            overlay.hide()
+            self.assertFalse(overlay.edge_timer.isActive())
+            self.assertFalse(overlay.edge_hover.isActive())
+        self.window.open_floating()
+        self.assertTrue(overlay.windowHandle().flags() & transparent)
+        self.window.dock_action.trigger()
+        self.assertFalse(overlay.docked)
+        self.assertTrue(overlay.panel.isVisible())
+        self.assertFalse(overlay.edge_timer.isActive())
+        self.assertFalse(overlay.windowHandle().flags() & transparent)
+        overlay.mode.click()
+        self.assertTrue(overlay.edge_timer.isActive())
+        self.assertTrue(overlay.windowHandle().flags() & transparent)
+
+    def test_top_bar_waits_for_popups_and_cancels_pending_collapse(self):
+        self.window.open_floating()
+        overlay = self.window.floating
+        overlay.reveal(immediate=True)
+        with patch("todo.desktop_dock.QCursor.pos", return_value=QPoint(-1, -1)):
+            for name in ("activeModalWidget", "activePopupWidget"):
+                with patch.object(QApplication, name, return_value=overlay):
+                    overlay.collapse_if_idle()
+                    self.assertTrue(overlay.expanded)
+                    self.assertTrue(overlay.collapse_timer.isActive())
+            overlay.reveal()
+            self.assertFalse(overlay.collapse_timer.isActive())
+            overlay.collapse_if_idle()
+            QTest.qWait(50)
+            overlay.reveal()
+            QTest.qWait(220)
+        self.assertEqual(overlay.openness, 1.0)
+        self.window.close()
+        self.assertFalse(overlay.isVisible())
+        self.assertFalse(overlay.collapse_timer.isActive())
+
+    def test_dock_choice_is_persisted_and_free_panel_can_move(self):
+        self.window.open_floating()
+        overlay = self.window.floating
+        overlay.reveal(immediate=True)
+        overlay.mode.click()
+        self.assertFalse(overlay.docked)
+        self.assertTrue(overlay.drag_bar.isVisible())
+        settings = QSettings(self.window.preferences.fileName(), QSettings.Format.IniFormat)
+        self.assertFalse(settings.value("dockAtTop", True, type=bool))
+        overlay.move(42, 50)
+        overlay.mode.click()
+        self.assertTrue(self.window.dock_action.isChecked())
+        self.assertTrue(settings.value("dockAtTop", False, type=bool))
+        self.window.dock_action.trigger()
+        self.assertEqual(overlay.pos(), QPoint(42, 50))
+
     def test_close_without_tray_keeps_taskbar_access(self):
         self.tray_available.return_value = False
         self.window.close()
@@ -84,8 +203,104 @@ class DesktopTrayTests(unittest.TestCase):
         self.assertFalse(self.window.isVisible())
         self.assertFalse(self.window.poller.isActive())
 
+    def test_keyboard_progress_save_respects_newlines_and_hidden_drafts(self):
+        self.window.storage.add_task(Task("任务"), activate=True)
+        self.window.refresh(force=True)
+        self.window.activateWindow()
+        self.app.processEvents()
+        ctrl = Qt.KeyboardModifier.ControlModifier
+        QTest.keyClick(self.window, Qt.Key.Key_E, ctrl)
+        editor = self.window.note_input
+        self.assertTrue(editor.hasFocus())
+        QTest.keyClicks(editor, "line1")
+        QTest.keyClick(editor, Qt.Key.Key_Return)
+        QTest.keyClicks(editor, "line2")
+        self.assertFalse(self.window.execution.notes)
+        self.window.note_button.click()
+        QTest.keyClick(self.window, Qt.Key.Key_S, ctrl)
+        self.assertFalse(self.window.execution.notes)
+        self.window.note_button.click()
+        QTest.keyClick(editor, Qt.Key.Key_S, ctrl)
+        self.assertEqual(self.window.execution.notes[0].text, "line1\nline2")
+        self.assertFalse(self.window.progress_editor.isVisible())
+        self.window.note_button.click()
+        QTest.keyClicks(editor, "second")
+        QTest.keyClick(editor, Qt.Key.Key_Return, ctrl)
+        self.assertEqual(len(self.window.execution.notes), 2)
+
+    def test_settings_rebind_and_persist_for_existing_overlay(self):
+        self.window.storage.add_task(Task("任务"), activate=True)
+        self.window.refresh(force=True)
+        self.window.open_floating()
+        overlay = self.window.floating
+        ctrl = Qt.KeyboardModifier.ControlModifier
+        settings = self.window.shortcuts
+        dialog = ShortcutDialog(self.window, settings)
+        dialog.show()
+        dialog.activateWindow()
+        self.app.processEvents()
+        editor = dialog.editors["save"]
+        editor.setFocus()
+        QTest.keyClick(editor, Qt.Key.Key_J, ctrl)
+        self.assertEqual(dialog.values()["save"], "Ctrl+J")
+        self.assertTrue(dialog.save.hasFocus())
+        QTest.keyClick(dialog.save, Qt.Key.Key_S, ctrl)
+        self.assertFalse(dialog.isVisible())
+        self.assertEqual(Shortcuts(self.window.storage.file_path).keys["save"], "Ctrl+J")
+        self.assertIn("Ctrl+J", self.window.save_note.text())
+        overlay.activateWindow()
+        self.app.processEvents()
+        seen = []
+
+        def fill():
+            info = self.app.activeModalWidget()
+            if isinstance(info, TaskInfoDialog):
+                info.note.setPlainText("悬浮窗新增进展")
+                QTest.keyClick(info.note, Qt.Key.Key_S, ctrl)
+                seen.append(info.isVisible())
+                QTest.keyClick(info.note, Qt.Key.Key_J, ctrl)
+                if info.isVisible():
+                    info.reject()
+
+        QTimer.singleShot(20, fill)
+        QTest.keyClick(overlay, Qt.Key.Key_E, ctrl)
+        self.assertEqual(seen, [True])
+        self.assertEqual(self.window.execution.notes[0].text, "悬浮窗新增进展")
+
+    def test_shortcut_conflicts_cancel_reset_and_invalid_config(self):
+        settings = self.window.shortcuts
+        settings.apply({**DEFAULTS, "new": "F8"})
+        dialog = ShortcutDialog(self.window, settings)
+        for invalid in ("Ctrl+S", "Ctrl+Enter", "Ctrl+,", "Ctrl+V", "A"):
+            dialog.editors["new"].setKeySequence(QKeySequence(invalid))
+            self.assertFalse(dialog.save.isEnabled(), invalid)
+        dialog.reset()
+        self.assertTrue(dialog.save.isEnabled())
+        self.assertEqual(dialog.values(), DEFAULTS)
+        dialog.reject()
+        self.assertEqual(settings.keys["new"], "F8")
+        settings.path.write_text("{", encoding="utf-8")
+        recovered = Shortcuts(self.window.storage.file_path)
+        self.assertTrue(recovered.load_error)
+        self.assertEqual(recovered.keys, DEFAULTS)
+
+    def test_new_task_save_key_requires_explicit_choice(self):
+        dialog = NewTaskDialog(self.window, None)
+        dialog.show()
+        dialog.activateWindow()
+        self.app.processEvents()
+        ctrl = Qt.KeyboardModifier.ControlModifier
+        dialog.name.setText("新任务")
+        QTest.keyClick(dialog.name, Qt.Key.Key_S, ctrl)
+        self.assertTrue(dialog.isVisible())
+        QTest.keyClick(dialog.name, Qt.Key.Key_1, ctrl)
+        QTest.keyClick(dialog.name, Qt.Key.Key_S, ctrl)
+        self.assertTrue(dialog.keep.isChecked())
+        self.assertEqual(dialog.result(), 1)
+
     def create_from_overlay(self, name, choice, progress=""):
         overlay = self.window.floating
+        overlay.reveal(immediate=True)
         owners = []
 
         def fill_dialog():
@@ -125,6 +340,7 @@ class DesktopTrayTests(unittest.TestCase):
         self.assertTrue(self.window.floating.switch.isEnabled())
 
     def test_overlay_create_cancel_switch_complete_and_resume(self):
+        self.window.dock_action.setChecked(False)
         self.window.showMinimized()
         self.app.processEvents()
         overlay = self.window.floating

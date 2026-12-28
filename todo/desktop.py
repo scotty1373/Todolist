@@ -8,10 +8,10 @@ from threading import Thread
 from urllib.parse import urlencode
 
 from PySide6.QtCore import (
-    QDate, QEasingCurve, QEvent, QLocale, QPointF, QRectF, QSize, QSignalBlocker, Qt, QTimer, QUrl,
+    QDate, QEasingCurve, QEvent, QLocale, QPointF, QRectF, QSettings, QSize, QSignalBlocker, Qt, QTimer, QUrl,
     QVariantAnimation, Signal,
 )
-from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QMouseEvent, QPainter, QPen, QShortcut
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QKeySequence, QMouseEvent, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QDateEdit, QDialog, QFileDialog, QFrame, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMainWindow, QScrollArea,
@@ -21,7 +21,9 @@ from PySide6.QtWidgets import (
 
 from .daily_report import daily_report, duration_text
 from .desktop_activity import ActivityTimeline
+from .desktop_dock import DockablePanel
 from .desktop_report import DailyReportDialog
+from .desktop_shortcuts import SETTINGS_KEY, ShortcutDialog, Shortcuts
 from .desktop_style import ACCENT, BORDER, MUTED, RESUME, SELECTION, configure_application
 from .models import ExecutionDayRecord, ExecutionEnd, ExecutionState, ResumeContext, Task, TaskStatus
 from .reminder import ReminderService
@@ -405,8 +407,6 @@ def interruption_field(dialog, content, current: Task, draft: str) -> QPlainText
     editor.setPlainText(draft)
     editor.setTabChangesFocus(True)
     content.addWidget(editor)
-    submit = QShortcut(QKeySequence("Ctrl+Return"), dialog)
-    submit.activated.connect(dialog.save.click)
     return editor
 
 
@@ -424,10 +424,9 @@ class NewTaskDialog(QDialog):
         content.addWidget(label("保存后怎么处理？", "caption"))
         self.keep = QRadioButton("只加入任务列表")
         self.activate = QRadioButton("切换到新任务" if current else "立即开始执行")
-        for choice, key in ((self.keep, "Ctrl+1"), (self.activate, "Ctrl+2")):
-            shortcut = QShortcut(QKeySequence(key), self)
-            shortcut.activated.connect(choice.click)
-            choice.setToolTip(key)
+        for choice, key in ((self.keep, "keep"), (self.activate, "activate")):
+            parent.shortcuts.bind(self, key, choice.click, button=choice)
+            choice.setText(f"{choice.text()}    {parent.shortcuts.keys[key]}")
             content.addWidget(choice)
         self.save = button("保存任务", self.accept, "primary")
         self.note = None
@@ -437,6 +436,7 @@ class NewTaskDialog(QDialog):
             self.activate.toggled.connect(self.note.setEnabled)
 
         actions = layout(horizontal=True)
+        parent.shortcuts.bind_save(self, actions)
         actions.addStretch()
         actions.addWidget(button("取消", self.reject, "quiet"))
         self.save.setDefault(True)
@@ -482,6 +482,7 @@ class SwitchDialog(QDialog):
             self.save.setText("中断任务")
         self.note = interruption_field(self, content, current, draft) if current else None
         actions = layout(horizontal=True)
+        parent.shortcuts.bind_save(self, actions)
         actions.addStretch()
         actions.addWidget(button("取消", self.reject, "quiet"))
         self.save.setDefault(True)
@@ -522,14 +523,12 @@ class TaskInfoDialog(QDialog):
         self.description.setTabChangesFocus(True)
         content.addWidget(self.description)
         actions = layout(horizontal=True)
-        actions.addWidget(label("Ctrl+Enter 保存", "muted"))
+        self.save = button("保存", self.accept, "primary")
+        overlay.shortcuts.bind_save(self, actions)
         actions.addStretch()
         actions.addWidget(button("取消", self.reject, "quiet"))
-        self.save = button("保存", self.accept, "primary")
         actions.addWidget(self.save)
         content.addLayout(actions)
-        shortcut = QShortcut(QKeySequence("Ctrl+Return"), self)
-        shortcut.activated.connect(self.save.click)
         self.note.textChanged.connect(self.update_save)
         self.description.textChanged.connect(self.update_save)
         self.update_save()
@@ -553,31 +552,19 @@ class TaskInfoDialog(QDialog):
         super().accept()
 
 
-class FloatingFocus(QWidget):
+class FloatingFocus(DockablePanel):
     def __init__(self, board):
-        super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
-                         Qt.WindowType.WindowStaysOnTopHint)
-        self.board = board
+        super().__init__(board)
+        self.shortcuts = board.shortcuts
         self.setWindowTitle("TodoList · 悬浮窗")
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setFixedWidth(min(400, board.screen().availableGeometry().width() - 12))
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        shell = layout(self, padding=3)
-        card = frame("overlay")
-        shell.addWidget(card)
-        content = layout(card, padding=14, gap=10)
+        content = layout(self.panel, padding=14, gap=10)
 
-        bar = DragBar()
-        top = layout(bar, horizontal=True)
-        caption = label("当前执行", "caption")
-        caption.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        top.addWidget(caption)
+        top = layout(horizontal=True, gap=5)
+        self.mode = button("", board.dock_action.toggle, "quiet")
+        top.addWidget(self.mode)
         top.addStretch()
         self.add_task = button("＋ 新增任务", board.create_task)
-        self.add_task.setToolTip("新增任务（Ctrl+N）")
         top.addWidget(self.add_task)
-        new_task_shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.New), self)
-        new_task_shortcut.activated.connect(self.add_task.click)
         self.report = button("日报", lambda: board.show_report(self), "quiet")
         self.report.setToolTip("预览并导出今日日报")
         top.addWidget(self.report)
@@ -587,15 +574,22 @@ class FloatingFocus(QWidget):
         dismiss.setAccessibleName("关闭悬浮窗")
         dismiss.setFixedWidth(max(34, dismiss.sizeHint().width()))
         top.addWidget(dismiss)
-        content.addWidget(bar)
+        content.addLayout(top)
 
-        focus_row = layout(horizontal=True)
+        self.drag_bar = DragBar()
+        self.drag_bar.setCursor(Qt.CursorShape.SizeAllCursor)
+        self.drag_bar.setToolTip("按住任务名或计时器拖动")
+        focus_row = layout(self.drag_bar, horizontal=True)
         self.name = ElidedLabel("compactName")
         self.clock = label("00:00:00", "compactClock")
+        for item in (self.name, self.clock):
+            item.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.clock.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         focus_row.addWidget(self.name, 1)
         focus_row.addWidget(self.clock)
-        content.addLayout(focus_row)
+        content.addWidget(self.drag_bar)
+        self.update_mode(self.docked)
+        board.dock_action.toggled.connect(self.update_mode)
         self.context = ResumeDetails()
         content.addWidget(self.context)
         self.resume = ResumeCard(board.resume_next)
@@ -626,6 +620,18 @@ class FloatingFocus(QWidget):
         self.feedback = QTimer(self)
         self.feedback.setSingleShot(True)
         self.feedback.timeout.connect(lambda: self.info.setText("补充信息"))
+        for command, control in (("new", self.add_task), ("progress", self.info), ("report", self.report),
+                                 ("resume", self.resume.go), ("finish", self.finish), ("interrupt", self.interrupt)):
+            self.shortcuts.bind(self, command, control.click, button=control)
+        self.shortcuts.bind(self, "switch", lambda: board.choose_task(owner=self))
+        settings = QShortcut(QKeySequence(SETTINGS_KEY), self)
+        settings.activated.connect(lambda: board.edit_shortcuts(self))
+
+    def update_mode(self, docked):
+        self.mode.setText("浮动" if docked else "停靠")
+        self.mode.setToolTip("切换为可拖动的悬浮窗" if docked else "停靠屏幕顶部，在细线上悬停约 0.4 秒展开")
+        self.drag_bar.setVisible(not docked)
+        self.set_docked(docked)
 
     def supplement(self):
         state = self.board.execution
@@ -648,15 +654,11 @@ class FloatingFocus(QWidget):
         self.feedback.start(1800)
 
     def sync(self, active, current_context, next_context, completed, alternatives) -> None:
+        self.set_summary(active, self.board.resume_queue)
         self.name.set_value(active.name if active else "暂无当前任务")
         self.context.sync(current_context)
         self.resume.sync(self.board.resume_queue, completed, next_context)
         self.resume.setVisible(bool(self.board.resume_queue))
-        if self.isVisible():
-            self.adjustSize()
-            screen = self.screen().availableGeometry()
-            if self.geometry().bottom() > screen.bottom():
-                self.move(self.x(), max(screen.top(), screen.bottom() + 1 - self.height()))
         for control in self.task_actions:
             control.setEnabled(active is not None)
         previous = self.tasks.currentData()
@@ -668,6 +670,8 @@ class FloatingFocus(QWidget):
             self.tasks.setCurrentIndex(self.tasks.findData(previous) if previous else -1)
             self.tasks.setEnabled(bool(alternatives))
         self.update_switch()
+        if self.isVisible():
+            self.layout_panel()
 
     def update_switch(self, _index=None) -> None:
         self.switch.setEnabled(self.tasks.currentIndex() >= 0)
@@ -687,6 +691,12 @@ class TaskDesktop(QMainWindow):
     def __init__(self, storage: TaskStorage):
         super().__init__()
         self.storage = storage
+        self.shortcuts = Shortcuts(storage.file_path)
+        self.preferences = QSettings(str(storage.file_path) + ".desktop.ini", QSettings.Format.IniFormat)
+        self.dock_action = QAction("悬浮窗停靠屏幕顶部", self)
+        self.dock_action.setCheckable(True)
+        self.dock_action.setChecked(self.preferences.value("dockAtTop", True, type=bool))
+        self.dock_action.toggled.connect(self.save_dock_mode)
         self.web = LocalTaskWeb(storage)
         self.execution = ExecutionState((), (), None)
         self.resume_queue = ()
@@ -707,8 +717,11 @@ class TaskDesktop(QMainWindow):
         self.setMinimumSize(min(530, screen.width() - 24), min(400, screen.height() - 54))
         self.resize(min(1240, screen.width() - 36), min(824, screen.height() - 64))
         self.build_workspace()
+        self.bind_shortcuts()
         self.attach_tray()
         self.refresh()
+        if self.shortcuts.load_error:
+            self.show_notice("无法读取快捷键设置，已使用默认按键")
         self.poller = QTimer(self)
         self.poller.setInterval(1000)
         self.poller.timeout.connect(self.poll)
@@ -730,16 +743,15 @@ class TaskDesktop(QMainWindow):
         toolbar.addSpacing(4)
         self.notice = ElidedLabel("muted")
         toolbar.addWidget(self.notice, 1)
-        add_task = button("＋ 新增任务", self.create_task)
-        add_task.setToolTip("新增任务（Ctrl+N）")
-        toolbar.addWidget(add_task)
-        new_task_shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.New), self)
-        new_task_shortcut.activated.connect(self.create_task)
+        self.add_task = button("＋ 新增任务", self.create_task)
+        toolbar.addWidget(self.add_task)
         toolbar.addWidget(button("悬浮窗", self.open_floating))
         more = QToolButton()
         more.setText("更多")
         more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         controls = QMenu(more)
+        controls.addAction(self.dock_action)
+        controls.addAction("快捷键设置…\tCtrl+,", lambda: self.edit_shortcuts(self))
         controls.addAction("导出今日日报", lambda: self.show_report(self))
         controls.addAction("打开 Web 日程", lambda: self.open_in_web(None))
         controls.addAction("导入旧任务…", self.import_tasks)
@@ -768,6 +780,37 @@ class TaskDesktop(QMainWindow):
         page.addLayout(self.body, 1)
         self.compact = None
         self.fit_workspace()
+
+    def bind_shortcuts(self):
+        for command, control in (("new", self.add_task), ("progress", self.note_button),
+                                 ("switch", self.switch_other), ("resume", self.resume_card.go),
+                                 ("finish", self.finish), ("interrupt", self.interrupt)):
+            self.shortcuts.bind(self, command, control.click, button=control)
+        self.shortcuts.bind(self, "report", lambda: self.show_report(self))
+        self.shortcuts.bind(self, "save", self.save_visible_progress, button=self.save_note)
+        settings = QShortcut(QKeySequence(SETTINGS_KEY), self)
+        settings.activated.connect(lambda: self.edit_shortcuts(self))
+        self.shortcuts.changed.connect(self.update_shortcut_hints)
+        self.update_shortcut_hints()
+
+    def update_shortcut_hints(self):
+        self.quick_add.setToolTip(self.add_task.toolTip())
+        self.save_note.setText(f"保存进展  {self.shortcuts.keys['save']}")
+
+    def save_visible_progress(self):
+        if self.progress_editor.isVisible():
+            self.save_note.click()
+
+    def edit_shortcuts(self, owner):
+        if QApplication.activeModalWidget():
+            return
+        dialog = ShortcutDialog(owner, self.shortcuts)
+        if owner is self.floating:
+            dialog.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
+        result = dialog.exec()
+        dialog.deleteLater()
+        if result == QDialog.DialogCode.Accepted:
+            self.show_notice("快捷键已保存")
 
     def fit_workspace(self) -> None:
         compact = self.width() < 960
@@ -893,9 +936,8 @@ class TaskDesktop(QMainWindow):
         self.search.setPlaceholderText("搜索任务名称或 ID")
         self.search.setAccessibleName("搜索任务名称或 ID")
         self.count = label(role="muted")
-        quick_add = button("＋ 新增任务", self.create_task, "quiet")
-        quick_add.setToolTip("新增任务（Ctrl+N）")
-        controls.addWidget(quick_add)
+        self.quick_add = button("＋ 新增任务", self.create_task, "quiet")
+        controls.addWidget(self.quick_add)
         controls.addWidget(self.filter)
         controls.addWidget(self.search, 1)
         controls.addWidget(self.count)
@@ -1046,12 +1088,15 @@ class TaskDesktop(QMainWindow):
 
         def finished(result):
             self.resume_prompt = None
+            if overlay and overlay.docked and overlay.isVisible():
+                overlay.collapse_timer.start()
             if result == QDialog.DialogCode.Accepted:
                 self.change_execution(task.id, state)
 
         dialog.finished.connect(finished)
         dialog.adjustSize()
         if overlay:
+            overlay.reveal(immediate=True)
             area = overlay.screen().availableGeometry().adjusted(8, 8, -8, -8)
             y = overlay.geometry().bottom() + 8
             if y + dialog.height() + 36 > area.bottom():
@@ -1167,6 +1212,7 @@ class TaskDesktop(QMainWindow):
         self.elapsed.setText(value)
         if self.floating:
             self.floating.clock.setText(value)
+            self.floating.set_elapsed(value)
         today = QDate.currentDate()
         if today != self.history_date.maximumDate():
             with QSignalBlocker(self.history_date):
@@ -1417,10 +1463,10 @@ class TaskDesktop(QMainWindow):
         if self.perform_transition(add, state, note) and owner is self.floating and not activate:
             owner.tasks.setCurrentIndex(owner.tasks.findData(task.id))
 
-    def choose_task(self) -> None:
+    def choose_task(self, *, owner=None) -> None:
         alternatives = self.available_tasks()
         if alternatives:
-            self.switch_dialog(self, choices=alternatives)
+            self.switch_dialog(owner or self, choices=alternatives)
 
     def switch_dialog(self, owner, *, target=None, choices=()) -> None:
         state = self.execution
@@ -1530,20 +1576,17 @@ class TaskDesktop(QMainWindow):
 
         self.perform(import_from_file)
 
+    def save_dock_mode(self, docked):
+        self.preferences.setValue("dockAtTop", docked)
+        self.preferences.sync()
+
     def open_floating(self, *, automatic=False) -> None:
-        first = self.floating is None
-        if first:
+        if self.floating is None:
             self.floating = FloatingFocus(self)
         self.floating_for_minimize = automatic
         self.sync_tracking()
         self.refresh_elapsed()
-        self.floating.adjustSize()
-        if first:
-            screen = self.screen().availableGeometry()
-            self.floating.move(max(screen.left(), screen.right() - self.floating.width() - 24), screen.top() + 36)
-        self.floating.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, automatic)
-        self.floating.show()
-        self.floating.raise_()
+        self.floating.present(automatic)
 
     def attach_tray(self) -> None:
         self.tray = QSystemTrayIcon(self.windowIcon(), self)
@@ -1552,6 +1595,9 @@ class TaskDesktop(QMainWindow):
         restore = menu.addAction("打开主窗口", self.show_main_window)
         menu.setDefaultAction(restore)
         menu.addAction("打开悬浮窗", self.open_floating)
+        menu.addAction(self.dock_action)
+        menu.addAction("快捷键设置…", lambda: self.edit_shortcuts(
+            self.floating if self.floating and self.floating.isVisible() else self))
         menu.addSeparator()
         menu.addAction("退出", self.quit_application)
         self.tray.setContextMenu(menu)
