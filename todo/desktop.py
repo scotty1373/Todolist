@@ -530,7 +530,7 @@ class TaskInfoDialog(QDialog):
         self.note.textChanged.connect(self.update_save)
         self.description.textChanged.connect(self.update_save)
         self.update_save()
-        self.note.setFocus()
+        self.description.setFocus()
 
     def update_save(self):
         self.save.setEnabled(bool(self.note.toPlainText().strip())
@@ -588,6 +588,23 @@ class FloatingFocus(DockablePanel):
         content.addWidget(self.drag_bar)
         self.update_mode(self.docked)
         board.dock_action.toggled.connect(self.update_mode)
+
+        self.quick_progress = QWidget()
+        progress = layout(self.quick_progress, horizontal=True)
+        self.quick_note = QPlainTextEdit()
+        # Both views edit the same draft for the current task.
+        self.quick_note.setDocument(board.note_input.document())
+        self.quick_note.setAccessibleName("本次进展")
+        self.quick_note.setPlaceholderText("记下本次进展或下一步…")
+        self.quick_note.setFixedHeight(max(54, self.quick_note.fontMetrics().lineSpacing() * 2 + 16))
+        self.quick_note.setTabChangesFocus(True)
+        self.quick_save = button("保存进展", self.save_quick_progress, "primary")
+        self.quick_save.setEnabled(False)
+        self.quick_note.textChanged.connect(self.update_quick_save)
+        progress.addWidget(self.quick_note, 1)
+        progress.addWidget(self.quick_save)
+        content.addWidget(self.quick_progress)
+
         self.context = ResumeDetails()
         content.addWidget(self.context)
         self.resume = ResumeCard(board.resume_next)
@@ -606,8 +623,8 @@ class FloatingFocus(DockablePanel):
 
         actions = layout(horizontal=True)
         self.finish = button("完成当前", board.complete_current)
-        self.info = button("补充信息", self.supplement)
-        self.info.setToolTip("记录本次进展或修改任务说明")
+        self.info = button("任务说明", self.supplement, "quiet")
+        self.info.setToolTip("打开窗口编辑任务说明")
         self.interrupt = button("中断", board.interrupt_current, "quiet")
         self.web = button("查看 Web", board.open_current_in_web, "quiet")
         self.task_actions = (self.finish, self.info, self.interrupt, self.web)
@@ -617,10 +634,12 @@ class FloatingFocus(DockablePanel):
         content.addLayout(actions)
         self.feedback = QTimer(self)
         self.feedback.setSingleShot(True)
-        self.feedback.timeout.connect(lambda: self.info.setText("补充信息"))
-        for command, control in (("new", self.add_task), ("progress", self.info), ("report", self.report),
+        self.feedback.timeout.connect(self.reset_feedback)
+        for command, control in (("new", self.add_task), ("report", self.report),
                                  ("resume", self.resume.go), ("finish", self.finish), ("interrupt", self.interrupt)):
             self.shortcuts.bind(self, command, control.click)
+        self.shortcuts.bind(self, "progress", self.focus_progress)
+        self.shortcuts.bind(self, "save", self.quick_save.click)
         self.shortcuts.bind(self, "switch", lambda: board.choose_task(owner=self))
         settings = QShortcut(QKeySequence(SETTINGS_KEY), self)
         settings.activated.connect(lambda: board.edit_shortcuts(self))
@@ -642,18 +661,34 @@ class FloatingFocus(DockablePanel):
         if result != QDialog.DialogCode.Accepted:
             return
         if dialog.note.toPlainText().strip():
-            self.board.note_drafts.pop(task.id, None)
-            if self.board.checkin_task_id == task.id:
-                self.board.note_input.clear()
-                self.board.progress_editor.hide()
+            self.board.clear_progress_draft(task.id)
         self.board.poll()
         self.board.show_notice(f"已保存任务信息 · {task.name}")
         self.info.setText("已保存 ✓")
         self.feedback.start(1800)
 
+    def focus_progress(self):
+        if self.board.checkin_task_id:
+            self.reveal(immediate=True)
+            self.quick_note.setFocus()
+
+    def update_quick_save(self):
+        self.quick_save.setEnabled(bool(self.quick_note.toPlainText().strip()))
+        self.quick_save.setText("保存进展")
+
+    def save_quick_progress(self):
+        if self.quick_progress.isVisible() and self.board.record_progress(owner=self):
+            self.quick_save.setText("已保存")
+            self.feedback.start(1800)
+
+    def reset_feedback(self):
+        self.quick_save.setText("保存进展")
+        self.info.setText("任务说明")
+
     def sync(self, active, current_context, next_context, completed, alternatives) -> None:
         self.set_summary(active, self.board.resume_queue)
         self.name.set_value(active.name if active else "暂无当前任务")
+        self.quick_progress.setVisible(active is not None)
         self.context.sync(current_context)
         self.resume.sync(self.board.resume_queue, completed, next_context)
         self.resume.setVisible(bool(self.board.resume_queue))
@@ -678,6 +713,12 @@ class FloatingFocus(DockablePanel):
         task_id = self.tasks.currentData()
         if task_id:
             self.board.start(task_id, owner=self)
+
+    def collapse_if_idle(self):
+        if self.docked and self.quick_note.hasFocus() and not self.quick_note.document().isEmpty():
+            self.collapse_timer.start()
+            return
+        super().collapse_if_idle()
 
     def hideEvent(self, event) -> None:
         if self.board.resume_prompt and self.board.resume_prompt.parentWidget() is self:
@@ -1183,19 +1224,25 @@ class TaskDesktop(QMainWindow):
                 self.note_drafts.pop(self.checkin_task_id, None)
         self.save_note.setEnabled(bool(text.strip()))
 
-    def record_progress(self) -> None:
+    def clear_progress_draft(self, task_id: str) -> None:
+        self.note_drafts.pop(task_id, None)
+        if self.checkin_task_id == task_id:
+            self.note_input.clear()
+            self.progress_editor.hide()
+
+    def record_progress(self, *, owner=None) -> bool:
         task_id = self.checkin_task_id
         text = self.note_input.toPlainText()
         if not task_id or not text.strip():
-            return
+            return False
+        state = self.execution
 
         def save():
-            self.storage.add_progress(task_id, text)
-            self.note_input.clear()
-            self.progress_editor.hide()
+            self.storage.supplement_task(task_id, text, expected_execution=state)
+            self.clear_progress_draft(task_id)
             return "进展已保存，可在切换历史中查看"
 
-        self.perform(save)
+        return self.perform(save, owner=owner)
 
     def refresh_elapsed(self) -> None:
         now = datetime.now(timezone.utc)
@@ -1375,13 +1422,14 @@ class TaskDesktop(QMainWindow):
     def show_notice(self, message: str) -> None:
         self.notice.set_value(message)
 
-    def perform(self, callback) -> bool:
+    def perform(self, callback, *, owner=None) -> bool:
         try:
             self.show_notice(callback())
             self.refresh(force=True)
             return True
         except (OSError, ValueError, TaskStorageError) as error:
-            QMessageBox.warning(self if self.isVisible() else self.floating, "TodoList", str(error))
+            parent = owner or (self if self.isVisible() else self.floating)
+            QMessageBox.warning(parent, "TodoList", str(error))
             return False
 
     def change_execution(self, task_id: str | None, state: ExecutionState, note: str = "") -> None:

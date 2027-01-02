@@ -16,7 +16,7 @@ COMMANDS = {
     "new": ("新增任务", "Ctrl+N"),
     "keep": ("仅加入任务列表", "Ctrl+1"),
     "activate": ("新增后立即执行", "Ctrl+2"),
-    "progress": ("补充进展 / 信息", "Ctrl+E"),
+    "progress": ("补充进展", "Ctrl+E"),
     "switch": ("选择任务切换", "Ctrl+K"),
     "interrupt": ("中断当前任务", "Ctrl+Shift+I"),
     "resume": ("恢复上一项", "Ctrl+R"),
